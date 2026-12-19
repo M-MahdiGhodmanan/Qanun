@@ -67,7 +67,13 @@ class NoticesMixin(ServiceBase):
             return [dict(row) for row in rows]
 
     def notices_detail(self, actor, notice_id):
-        """Return a notice and its thread only to its sender or recipients."""
+        """Return a notice and its visible thread to its sender or recipients.
+
+        FR-22 addresses every reply and work report to the manager who sent the
+        notice. The sender therefore receives the complete thread, while a
+        recipient can read only their own submissions and never another
+        recipient's report.
+        """
         self._require(actor)
         notice_id = whole(notice_id, "شناسه اعلان", 1)
         with self.db.read() as conn:
@@ -78,16 +84,32 @@ class NoticesMixin(ServiceBase):
             recipient = conn.execute(
                 "SELECT 1 FROM notification_recipients WHERE notice_id=? AND user_id=?",
                 (notice_id, actor["user_id"])).fetchone()
-            if notice["sender_id"] != actor["user_id"] and recipient is None:
+            is_sender = notice["sender_id"] == actor["user_id"]
+            if not is_sender and recipient is None:
                 raise PermissionDenied("این اعلان برای شما نیست.")
-            replies = [dict(row) for row in conn.execute(
-                """SELECT r.body, r.sent_at, u.full_name AS author FROM notification_replies r
-                   JOIN users u ON u.user_id=r.author_id WHERE r.notice_id=? ORDER BY r.sent_at""",
-                (notice_id,))]
-            reports = [dict(row) for row in conn.execute(
-                """SELECT w.body, w.submitted_at, u.full_name AS author FROM work_reports w
-                   JOIN users u ON u.user_id=w.author_id WHERE w.notice_id=? ORDER BY w.submitted_at""",
-                (notice_id,))]
+
+            reply_sql = """SELECT r.body, r.sent_at, u.full_name AS author
+                           FROM notification_replies r
+                           JOIN users u ON u.user_id=r.author_id
+                           WHERE r.notice_id=?"""
+            reply_params = [notice_id]
+            if not is_sender:
+                reply_sql += " AND r.author_id=?"
+                reply_params.append(actor["user_id"])
+            reply_sql += " ORDER BY r.sent_at, r.reply_id"
+            replies = [dict(row) for row in conn.execute(reply_sql, reply_params)]
+
+            report_sql = """SELECT w.body, w.submitted_at, u.full_name AS author
+                            FROM work_reports w
+                            JOIN users u ON u.user_id=w.author_id
+                            WHERE w.notice_id=?"""
+            report_params = [notice_id]
+            if not is_sender:
+                report_sql += " AND w.author_id=?"
+                report_params.append(actor["user_id"])
+            report_sql += " ORDER BY w.submitted_at, w.report_id"
+            reports = [dict(row) for row in conn.execute(report_sql, report_params)]
+
             recipients = [dict(row) for row in conn.execute(
                 """SELECT u.user_id, u.full_name FROM notification_recipients m
                    JOIN users u ON u.user_id=m.user_id WHERE m.notice_id=?""", (notice_id,))]

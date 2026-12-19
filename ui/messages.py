@@ -26,11 +26,12 @@ class NoticeDialog(QDialog):
         meta.setObjectName("muted")
         meta.setWordWrap(True)
         outer.addWidget(meta)
-        outer.addWidget(QLabel("پاسخ‌ها"))
+        is_sender = window.user["user_id"] == detail["notice"]["sender_id"]
+        outer.addWidget(QLabel("پاسخ‌ها" if is_sender else "پاسخ‌های من"))
         replies = make_table([("نویسنده", "author"), ("متن", "body"), ("زمان", "sent_at")])
         fill_table(replies, detail["replies"], [("", "author"), ("", "body"), ("", "sent_at")])
         outer.addWidget(replies, 1)
-        outer.addWidget(QLabel("گزارش‌های کار"))
+        outer.addWidget(QLabel("گزارش‌های کار" if is_sender else "گزارش‌های من"))
         reports = make_table([("نویسنده", "author"), ("متن", "body"),
                               ("زمان", "submitted_at")])
         fill_table(reports, detail["reports"],
