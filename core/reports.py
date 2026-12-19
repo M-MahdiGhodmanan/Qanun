@@ -70,15 +70,21 @@ class ReportsMixin(ServiceBase):
         with self.db.read() as conn:
             rows = conn.execute(
                 """SELECT d.brand_name, b.lot_number, l.name AS shelf_name, b.expiry_date,
-                   bal.physical_qty,
-                   CAST(julianday(b.expiry_date)-julianday('now','localtime') AS INTEGER) AS days_left
+                   bal.physical_qty
                    FROM batches b JOIN drugs d ON d.drug_id=b.drug_id
                    JOIN batch_balances bal ON bal.receipt_id=b.receipt_id
                    JOIN storage_locations l ON l.location_id=b.shelf_id
                    WHERE bal.physical_qty>0 AND b.status='active' AND b.expiry_date <= ?
                    ORDER BY b.expiry_date""",
                 ((date.today() + timedelta(days=days)).isoformat(),))
-            return [dict(row) for row in rows]
+            result = []
+            for row in rows:
+                item = dict(row)
+                # Use the same local-calendar calculation as dashboard() and
+                # stock_batches() so a displayed day count never drifts by one.
+                item["days_left"] = days_until(row["expiry_date"])
+                result.append(item)
+            return result
 
     def reports_intake(self, actor, date_from=None, date_to=None):
         """Report stock receipts in an inclusive date range."""
