@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLineEdit,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLineEdit,
     QMessageBox, QPushButton, QVBoxLayout,
 )
 
@@ -24,6 +24,9 @@ class CatalogPage(Page):
         self.search = QLineEdit()
         self.search.setPlaceholderText("جستجوی نام، کد یا بارکد")
         row.addWidget(self.search, 1)
+        self.show_inactive = QCheckBox("نمایش غیرفعال‌ها")
+        self.show_inactive.toggled.connect(lambda _: self.load())
+        row.addWidget(self.show_inactive)
         if self.role in ("pharmacist", "manager"):
             row.addWidget(self.button("داروی جدید", lambda: self.edit(None), True))
         row.addWidget(self.button("ویرایش", self.edit_selected))
@@ -33,6 +36,7 @@ class CatalogPage(Page):
         row.addWidget(self.button("جایگزین‌ها", self.alternatives))
         if self.role in ("pharmacist", "manager"):
             row.addWidget(self.button("غیرفعال‌سازی", self.deactivate))
+            row.addWidget(self.button("فعال‌سازی", self.activate))
         self.table = make_table(CATALOG_COLUMNS)
         self.table.doubleClicked.connect(lambda _: self.edit(selected_row(self.table, self.rows)))
         self.area.addWidget(self.table, 1)
@@ -47,7 +51,9 @@ class CatalogPage(Page):
         query = self.search.text().strip()
 
         def work():
-            return {"drugs": self.client.call("drugs.list", query=query),
+            return {"drugs": self.client.call(
+                        "drugs.list", query=query,
+                        include_inactive=self.show_inactive.isChecked()),
                     "profiles": self.client.call("profiles.list")}
 
         self.window.call(work, self.show_data)
@@ -123,6 +129,16 @@ class CatalogPage(Page):
         self.window.call(lambda: self.client.call("drugs.deactivate", drug_id=record["drug_id"]),
                          self.reload)
 
+    def activate(self):
+        record = selected_row(self.table, self.rows)
+        if not record or record["active"]:
+            return
+        if QMessageBox.question(self, "فعال‌سازی",
+                                f"داروی {record['brand_name']} دوباره فعال شود؟") != QMessageBox.Yes:
+            return
+        self.window.call(lambda: self.client.call(
+            "drugs.update", drug_id=record["drug_id"], data={"is_active": True}), self.reload)
+
     def alternatives(self):
         record = selected_row(self.table, self.rows)
         if not record or self.role not in ("pharmacist", "manager"):
@@ -147,7 +163,8 @@ class AlternativesDialog(QDialog):
         self.window = window
         self.client = window.client
         self.drug = drug
-        self.drugs = [item for item in drugs if item["drug_id"] != drug["drug_id"]]
+        self.drugs = [item for item in drugs
+                      if item["drug_id"] != drug["drug_id"] and item["active"]]
         self.rows = []
         self.setWindowTitle(f"جایگزین‌های {drug['brand_name']}")
         self.resize(560, 520)

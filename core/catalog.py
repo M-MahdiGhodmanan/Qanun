@@ -11,8 +11,13 @@ from .common import CATEGORIES, PermissionDenied, QanunError, audit, text, whole
 class CatalogMixin(ServiceBase):
     """Catalogue operations shared by pharmacists, warehouse staff, and managers."""
 
-    def drugs_list(self, actor, query=""):
-        """Return catalogue rows with physical and sellable stock totals."""
+    def drugs_list(self, actor, query="", include_inactive=False):
+        """Return catalogue rows with physical and sellable stock totals.
+
+        FR-02 treats deactivation as a soft delete: archived drugs leave the
+        normal list but their history remains available through detail and
+        reports. Catalogue maintenance can opt in with ``include_inactive``.
+        """
         self._require(actor)
         query = (query or "").strip()
         pattern = f"%{query}%"
@@ -27,10 +32,11 @@ class CatalogMixin(ServiceBase):
                        WHERE b.drug_id=d.drug_id AND b.status='active' AND bal.physical_qty>0
                          AND b.expiry_date>=?),0) AS sellable_stock
                    FROM drugs d JOIN storage_profiles p ON p.profile_id=d.storage_profile_id
-                   WHERE ?='' OR d.brand_name LIKE ? OR d.generic_name LIKE ?
-                         OR d.drug_code LIKE ? OR d.barcode LIKE ?
+                   WHERE (?=1 OR d.is_active=1)
+                     AND (?='' OR d.brand_name LIKE ? OR d.generic_name LIKE ?
+                         OR d.drug_code LIKE ? OR d.barcode LIKE ?)
                    ORDER BY d.is_active DESC, d.brand_name""",
-                (today(), query, pattern, pattern, pattern, pattern))
+                (today(), 1 if include_inactive else 0, query, pattern, pattern, pattern, pattern))
             result = []
             for row in rows:
                 item = dict(row)
@@ -222,8 +228,11 @@ class CatalogMixin(ServiceBase):
             raise QanunError("نوع جایگزینی معتبر نیست.")
         with self.db.transaction() as conn:
             for drug in (original_drug_id, alternative_drug_id):
-                if conn.execute("SELECT 1 FROM drugs WHERE drug_id=?", (drug,)).fetchone() is None:
+                row = conn.execute("SELECT is_active FROM drugs WHERE drug_id=?", (drug,)).fetchone()
+                if row is None:
                     raise QanunError("دارو پیدا نشد.")
+                if not row["is_active"]:
+                    raise QanunError("امکان تعریف جایگزین برای داروی غیرفعال وجود ندارد.")
             conn.execute(
                 """DELETE FROM drug_substitutions WHERE
                    (original_drug_id=? AND alternative_drug_id=?)
