@@ -82,12 +82,14 @@ class StockMixin(ServiceBase):
             if receipt_id is not None:
                 receipt_id = whole(receipt_id, "شناسه سری", 1)
                 row = conn.execute(
-                    """SELECT b.*, bal.physical_qty, d.brand_name FROM batches b
+                    """SELECT b.*, bal.physical_qty, d.brand_name, d.is_active FROM batches b
                        JOIN batch_balances bal ON bal.receipt_id=b.receipt_id
                        JOIN drugs d ON d.drug_id=b.drug_id WHERE b.receipt_id=?""",
                     (receipt_id,)).fetchone()
                 if row is None:
                     raise QanunError("سری پیدا نشد.")
+                if not row["is_active"]:
+                    raise QanunError("خروج از سری داروی غیرفعال مجاز نیست.")
                 if row["status"] != "active" or row["expiry_date"] < today():
                     raise QanunError("خروج از سری غیرفعال یا منقضی مجاز نیست.")
                 if quantity > row["physical_qty"]:
@@ -97,10 +99,12 @@ class StockMixin(ServiceBase):
                           "selection_mode": "manual"}]
             else:
                 drug_id = whole(drug_id, "شناسه دارو", 1)
-                drug = conn.execute("SELECT brand_name FROM drugs WHERE drug_id=?",
+                drug = conn.execute("SELECT brand_name, is_active FROM drugs WHERE drug_id=?",
                                     (drug_id,)).fetchone()
                 if drug is None:
                     raise QanunError("دارو پیدا نشد.")
+                if not drug["is_active"]:
+                    raise QanunError("خروج از سری داروی غیرفعال مجاز نیست.")
                 rows = conn.execute(
                     """SELECT b.receipt_id, b.drug_id, bal.physical_qty
                        FROM batches b JOIN batch_balances bal ON bal.receipt_id=b.receipt_id

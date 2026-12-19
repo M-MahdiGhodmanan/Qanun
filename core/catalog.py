@@ -86,8 +86,9 @@ class CatalogMixin(ServiceBase):
                          AND b.expiry_date>=?),0) AS stock
                FROM drug_substitutions s JOIN drugs d ON d.drug_id =
                     CASE WHEN s.original_drug_id=? THEN s.alternative_drug_id ELSE s.original_drug_id END
-               WHERE (s.original_drug_id=? AND s.direction IN ('oneWay','twoWay'))
-                  OR (s.alternative_drug_id=? AND s.direction='twoWay')
+               WHERE d.is_active=1
+                 AND ((s.original_drug_id=? AND s.direction IN ('oneWay','twoWay'))
+                   OR (s.alternative_drug_id=? AND s.direction='twoWay'))
                ORDER BY d.brand_name""",
             (drug_id, today(), drug_id, drug_id, drug_id))
         return [dict(row) for row in rows]
