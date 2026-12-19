@@ -1,0 +1,260 @@
+"""SQLite storage for the central Qanun service."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+
+SCHEMA = Path(__file__).with_name("schema.sql")
+PASSWORD_ROUNDS = 600_000
+REQUIRED_TABLES = {
+    "users", "storage_profiles", "drugs", "drug_substitutions", "storage_locations",
+    "location_profiles", "batches", "sales_invoices", "invoice_lines", "non_sale_exits",
+    "customer_returns", "waste_records", "audit_events", "notifications",
+    "notification_recipients", "notification_replies", "work_reports", "store_state",
+}
+
+
+def now_text():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def hash_password(password):
+    if not isinstance(password, str) or len(password.strip()) < 6:
+        raise ValueError("رمز عبور باید حداقل ۶ نویسه باشد.")
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ROUNDS)
+    return f"pbkdf2_sha256${PASSWORD_ROUNDS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password, stored):
+    try:
+        scheme, rounds, salt, digest = stored.split("$")
+        if scheme != "pbkdf2_sha256":
+            return False
+        expected = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt), int(rounds))
+        return hmac.compare_digest(expected.hex(), digest)
+    except (AttributeError, ValueError):
+        return False
+
+
+class Database:
+    def __init__(self, path, initialize=True):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.depth = 0
+        self.conn = self._connect()
+        if initialize:
+            self._initialize()
+            self.ensure_profiles()
+            self.ensure_admin()
+
+    def _connect(self):
+        conn = sqlite3.connect(self.path, check_same_thread=False,
+                               isolation_level=None, timeout=15)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA recursive_triggers = ON")
+        conn.execute("PRAGMA busy_timeout = 15000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        return conn
+
+    def _initialize(self):
+        if self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone():
+            return
+        self.conn.executescript(SCHEMA.read_text(encoding="utf-8"))
+        self.conn.execute("PRAGMA foreign_keys = ON")
+
+    def ensure_profiles(self):
+        if self.conn.execute("SELECT COUNT(*) FROM storage_profiles").fetchone()[0]:
+            return
+        with self.transaction() as conn:
+            for conditions in ("یخچال (۲ تا ۸ درجه)", "محل خنک (۸ تا ۱۵ درجه)",
+                               "اتاق خشک (۱۵ تا ۲۵ درجه)"):
+                conn.execute("INSERT INTO storage_profiles(conditions) VALUES (?)", (conditions,))
+
+    def ensure_admin(self):
+        if self.conn.execute("SELECT COUNT(*) FROM users WHERE role='manager'").fetchone()[0]:
+            return
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO users(role, full_name, username, password_hash) VALUES ('manager',?,?,?)",
+                ("مدیر سامانه", "admin", hash_password("admin123")))
+
+    @contextmanager
+    def read(self):
+        with self.lock:
+            yield self.conn
+
+    @contextmanager
+    def transaction(self):
+        with self.lock:
+            if self.depth:
+                self.depth += 1
+                try:
+                    yield self.conn
+                finally:
+                    self.depth -= 1
+                return
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.depth = 1
+            try:
+                yield self.conn
+                self.conn.execute("UPDATE store_state SET revision = revision + 1 WHERE state_id = 1")
+                self.conn.execute("COMMIT")
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            finally:
+                self.depth = 0
+
+    def revision(self):
+        with self.read() as conn:
+            return conn.execute("SELECT revision FROM store_state WHERE state_id=1").fetchone()[0]
+
+    def backup_bytes(self):
+        with self.lock:
+            self.conn.execute("PRAGMA wal_checkpoint(FULL)")
+            temporary = self.path.with_suffix(".backup.tmp")
+            temporary.unlink(missing_ok=True)
+            target = sqlite3.connect(temporary)
+            try:
+                self.conn.backup(target)
+            finally:
+                target.close()
+            try:
+                return temporary.read_bytes()
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def restore_bytes(self, data):
+        temporary = self.path.with_suffix(".restore.tmp")
+        temporary.write_bytes(data)
+        check = sqlite3.connect(temporary)
+        try:
+            if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("فایل پشتیبان سالم نیست.")
+            tables = {row[0] for row in check.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if not REQUIRED_TABLES <= tables:
+                raise ValueError("فایل پشتیبان متعلق به سامانهٔ قانون نیست.")
+        finally:
+            check.close()
+        with self.lock:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.conn.close()
+            previous = self.path.with_suffix(".before-restore.sqlite3")
+            try:
+                if self.path.exists():
+                    os.replace(self.path, previous)
+                for suffix in ("-wal", "-shm"):
+                    Path(str(self.path) + suffix).unlink(missing_ok=True)
+                os.replace(temporary, self.path)
+                self.conn = self._connect()
+                self.conn.execute("UPDATE store_state SET revision = revision + 1 WHERE state_id = 1")
+            except BaseException:
+                if previous.exists():
+                    for suffix in ("-wal", "-shm"):
+                        Path(str(self.path) + suffix).unlink(missing_ok=True)
+                    self.path.unlink(missing_ok=True)
+                    os.replace(previous, self.path)
+                self.conn = self._connect()
+                raise
+
+    def close(self):
+        with self.lock:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def today():
+    return date.today().isoformat()
+
+
+def days_until(value):
+    return (date.fromisoformat(value) - date.today()).days
+
+
+def seed_demo(db):
+    """Create one shelf, five drugs and a sale for the presentation."""
+    if db.conn.execute("SELECT COUNT(*) FROM drugs").fetchone()[0]:
+        return False
+    with db.transaction() as conn:
+        profiles = {row["conditions"]: row["profile_id"] for row in conn.execute(
+            "SELECT profile_id, conditions FROM storage_profiles")}
+        dry = profiles["اتاق خشک (۱۵ تا ۲۵ درجه)"]
+        cool = profiles["محل خنک (۸ تا ۱۵ درجه)"]
+        fridge = profiles["یخچال (۲ تا ۸ درجه)"]
+
+        def staff(username, password, role, full_name):
+            conn.execute(
+                "INSERT INTO users(role, full_name, username, password_hash) VALUES (?,?,?,?)",
+                (role, full_name, username, hash_password(password)))
+            return conn.execute("SELECT user_id FROM users WHERE username=?", (username,)).fetchone()[0]
+
+        pharmacist = staff("pharmacist", "pharma123", "pharmacist", "داروساز شیفت")
+        warehouse = staff("warehouse", "store123", "warehouseKeeper", "انباردار")
+        manager = conn.execute("SELECT user_id FROM users WHERE role='manager'").fetchone()[0]
+
+        shelves = {}
+        for name, supported in (("قفسه A-1", (dry, cool)), ("قفسه B-1", (dry, cool, fridge)),
+                                ("یخچال ۱", (fridge,))):
+            cursor = conn.execute(
+                "INSERT INTO storage_locations(name, kind, description) VALUES (?,'shelf','')", (name,))
+            shelves[name] = cursor.lastrowid
+            for profile in supported:
+                conn.execute("INSERT INTO location_profiles(location_id, profile_id) VALUES (?,?)",
+                             (cursor.lastrowid, profile))
+
+        drugs = [
+            ("DRG-001", "6260000000011", "استامینوفن ۵۰۰", "Paracetamol", "داروپخش", "۵۰۰ میلی‌گرم", "قرص", "OTC", dry, 45_000, 20, 10),
+            ("DRG-002", "6260000000028", "ایبوپروفن ۴۰۰", "Ibuprofen", "عبیدی", "۴۰۰ میلی‌گرم", "قرص", "OTC", dry, 62_000, 15, None),
+            ("DRG-003", "6260000000035", "آموکسی‌سیلین ۵۰۰", "Amoxicillin", "فارماشیمی", "۵۰۰ میلی‌گرم", "کپسول", "prescription", dry, 98_000, 10, 4),
+            ("DRG-004", "6260000000042", "انسولین رپید", "Insulin aspart", "نوونوردیسک", "۱۰۰ واحد", "ویال", "prescription", fridge, 1_250_000, 5, 2),
+            ("DRG-005", "6260000000059", "متفرمین ۵۰۰", "Metformin", "تهران‌شیمی", "۵۰۰ میلی‌گرم", "قرص", "prescription", dry, 38_000, 30, None),
+        ]
+        ids = {}
+        for code, barcode, brand, generic, maker, dose, form, category, profile, price, minimum, cap in drugs:
+            cursor = conn.execute(
+                """INSERT INTO drugs(drug_code,barcode,brand_name,generic_name,manufacturer,dose,form,
+                   category,storage_profile_id,official_price,min_stock,max_purchase_qty)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (code, barcode, brand, generic, maker, dose, form, category, profile, price, minimum, cap))
+            ids[code] = cursor.lastrowid
+
+        received = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
+        batches = [
+            ("DRG-001", "LOT-A", 40, 28_000, "داروپخش", 8, "قفسه A-1"),
+            ("DRG-001", "LOT-B", 30, 30_000, "داروپخش", 40, "قفسه A-1"),
+            ("DRG-002", "LOT-C", 9, 42_000, "عبیدی", 50, "قفسه B-1"),
+            ("DRG-003", "LOT-D", 18, 70_000, "فارماشیمی", 120, "قفسه A-1"),
+            ("DRG-004", "LOT-E", 6, 900_000, "نوونوردیسک", 90, "یخچال ۱"),
+            ("DRG-005", "LOT-F", 12, 25_000, "تهران‌شیمی", 200, "قفسه B-1"),
+        ]
+        for code, lot, qty, cost, supplier, days, shelf in batches:
+            conn.execute(
+                """INSERT INTO batches(drug_id,shelf_id,received_by,lot_number,received_at,expiry_date,
+                   received_qty,purchase_price,supplier_name) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (ids[code], shelves[shelf], warehouse, lot, received,
+                 (date.today() + timedelta(days=days)).isoformat(), qty, cost, supplier))
+
+        conn.execute(
+            "INSERT INTO notifications(sender_id, body, sent_at) VALUES (?,?,?)",
+            (manager, "شمارش موجودی قفسهٔ B-1 تا پایان هفته انجام شود.", now_text()))
+        notice = conn.execute("SELECT MAX(notice_id) FROM notifications").fetchone()[0]
+        for user in (pharmacist, warehouse):
+            conn.execute("INSERT INTO notification_recipients(notice_id,user_id) VALUES (?,?)",
+                         (notice, user))
+
+    return True
