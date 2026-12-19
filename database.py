@@ -1,4 +1,10 @@
-"""SQLite storage for the central Qanun service."""
+"""SQLite storage for the central Qanun service.
+
+The desktop server owns one connection to a local SQLite database. All reads
+and writes are serialized by a reentrant lock because HTTP worker threads share
+that connection. Every state-changing service command runs in one transaction
+together with its audit entries and a single increment of ``store_state``.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +19,10 @@ from pathlib import Path
 
 
 SCHEMA = Path(__file__).with_name("schema.sql")
+# PBKDF2-HMAC-SHA256 work factor used for all newly stored password hashes.
 PASSWORD_ROUNDS = 600_000
+# Tables that must exist before a backup is accepted for restore. This is a
+# structural allow-list, not a full schema-version check.
 REQUIRED_TABLES = {
     "users", "storage_profiles", "drugs", "drug_substitutions", "storage_locations",
     "location_profiles", "batches", "sales_invoices", "invoice_lines", "non_sale_exits",
@@ -23,10 +32,17 @@ REQUIRED_TABLES = {
 
 
 def now_text():
+    """Return pharmacy-local time in the timestamp format required by SQL."""
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def hash_password(password):
+    """Hash a password with a fresh salt using PBKDF2-HMAC-SHA256.
+
+    Stored format: ``pbkdf2_sha256$rounds$salt_hex$digest_hex``. The iteration
+    count is embedded so existing hashes remain verifiable if the default
+    work factor changes later.
+    """
     if not isinstance(password, str) or len(password.strip()) < 6:
         raise ValueError("رمز عبور باید حداقل ۶ نویسه باشد.")
     salt = os.urandom(16)
@@ -35,6 +51,7 @@ def hash_password(password):
 
 
 def verify_password(password, stored):
+    """Verify a password against a stored hash using constant-time comparison."""
     try:
         scheme, rounds, salt, digest = stored.split("$")
         if scheme != "pbkdf2_sha256":
@@ -47,6 +64,14 @@ def verify_password(password, stored):
 
 
 class Database:
+    """Own the SQLite connection, locking, transactions, and snapshot backup.
+
+    ``read`` and ``transaction`` are context managers that both acquire the
+    same reentrant lock. ``transaction`` is also reentrant: nested calls join
+    the outer transaction, and only the outermost commit advances the shared
+    revision counter once.
+    """
+
     def __init__(self, path, initialize=True):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,6 +84,13 @@ class Database:
             self.ensure_admin()
 
     def _connect(self):
+        """Open the shared connection with explicit transaction and FK control.
+
+        ``isolation_level=None`` disables sqlite3's implicit transaction
+        management so ``transaction`` can issue BEGIN IMMEDIATE and COMMIT
+        explicitly. WAL keeps readers independent on disk, while the process
+        lock serializes access to the single shared connection.
+        """
         conn = sqlite3.connect(self.path, check_same_thread=False,
                                isolation_level=None, timeout=15)
         conn.row_factory = sqlite3.Row
@@ -69,12 +101,14 @@ class Database:
         return conn
 
     def _initialize(self):
+        """Create the schema when this is a brand-new database file."""
         if self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone():
             return
         self.conn.executescript(SCHEMA.read_text(encoding="utf-8"))
         self.conn.execute("PRAGMA foreign_keys = ON")
 
     def ensure_profiles(self):
+        """Insert the three default storage profiles once, on an empty table."""
         if self.conn.execute("SELECT COUNT(*) FROM storage_profiles").fetchone()[0]:
             return
         with self.transaction() as conn:
@@ -83,6 +117,7 @@ class Database:
                 conn.execute("INSERT INTO storage_profiles(conditions) VALUES (?)", (conditions,))
 
     def ensure_admin(self):
+        """Create the bootstrap manager account when no manager exists yet."""
         if self.conn.execute("SELECT COUNT(*) FROM users WHERE role='manager'").fetchone()[0]:
             return
         with self.transaction() as conn:
@@ -92,11 +127,24 @@ class Database:
 
     @contextmanager
     def read(self):
+        """Serialize read access and yield the shared connection.
+
+        The lock prevents interleaving with a transaction on the same
+        connection. Callers must not mutate state inside this context.
+        """
         with self.lock:
             yield self.conn
 
     @contextmanager
     def transaction(self):
+        """Run a unit of work with one lock, one commit, and one revision bump.
+
+        The outermost call issues ``BEGIN IMMEDIATE`` so the write lock is
+        acquired before any domain checks. Any exception rolls the whole unit
+        back, including audit rows. Nested calls share the outer transaction
+        and must not assume their changes are committed when they return.
+        """
+
         with self.lock:
             if self.depth:
                 self.depth += 1
@@ -118,10 +166,16 @@ class Database:
                 self.depth = 0
 
     def revision(self):
+        """Return the current shared data revision used by clients for refresh."""
         with self.read() as conn:
             return conn.execute("SELECT revision FROM store_state WHERE state_id=1").fetchone()[0]
 
     def backup_bytes(self):
+        """Return a consistent, self-contained SQLite snapshot as bytes.
+
+        WAL is checkpointed first, then SQLite's online backup API writes a
+        temporary single-file copy. The temporary file is always removed.
+        """
         with self.lock:
             self.conn.execute("PRAGMA wal_checkpoint(FULL)")
             temporary = self.path.with_suffix(".backup.tmp")
@@ -137,6 +191,15 @@ class Database:
                 temporary.unlink(missing_ok=True)
 
     def restore_bytes(self, data):
+        """Validate and atomically replace the live database with a snapshot.
+
+        Validation happens on a temporary file before the live connection is
+        touched. While holding the lock, the current file is preserved as a
+        ``.before-restore.sqlite3`` rollback copy until the replacement opens
+        successfully. The restored database gets one revision bump so clients
+        discard stale caches; the in-memory session table is cleared by the
+        RPC layer after this call.
+        """
         temporary = self.path.with_suffix(".restore.tmp")
         temporary.write_bytes(data)
         check = sqlite3.connect(temporary)
@@ -171,6 +234,7 @@ class Database:
                 raise
 
     def close(self):
+        """Close the shared connection while tolerating an already-closed DB."""
         with self.lock:
             try:
                 self.conn.close()
@@ -179,15 +243,22 @@ class Database:
 
 
 def today():
+    """Return the local calendar date as ISO text (YYYY-MM-DD)."""
     return date.today().isoformat()
 
 
 def days_until(value):
+    """Return signed whole days from today to an ISO date (negative = expired)."""
     return (date.fromisoformat(value) - date.today()).days
 
 
 def seed_demo(db):
-    """Create one shelf, five drugs and a sale for the presentation."""
+    """Insert the demonstration catalogue, shelves, batches, and notice.
+
+    The operation is idempotent at the dataset level: it does nothing once at
+    least one drug exists. The caller (``Service.seed_demo``) then adds a sale
+    and a waste request through normal business operations.
+    """
     if db.conn.execute("SELECT COUNT(*) FROM drugs").fetchone()[0]:
         return False
     with db.transaction() as conn:

@@ -1,4 +1,10 @@
-"""Qanun entry point: the manager runs a server, everyone else connects over the LAN."""
+"""Qanun entry point: the manager runs a server, everyone else connects over the LAN.
+
+In server mode this process opens the SQLite database, starts the threaded
+JSON-RPC service, and also opens the desktop GUI against that local server.
+In client mode it connects the GUI to another machine's server. A Qt lock
+file prevents two server processes from sharing the same database path.
+"""
 
 from __future__ import annotations
 
@@ -17,12 +23,18 @@ from ui_theme import STYLE, install_theme
 
 
 def data_dir():
+    """Return the writable directory for bundled data next to the executable.
+
+    Frozen PyInstaller builds keep the database beside ``Qanun.exe``; source
+    runs keep it beside ``main.py``.
+    """
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
     return Path(__file__).resolve().parent
 
 
 def parse_args():
+    """Parse command-line options for server or client operation."""
     parser = argparse.ArgumentParser(prog="Qanun", description="سامانهٔ داروخانهٔ قانون")
     parser.add_argument("--server", action="store_true", help="میزبانی پایگاه داده روی این سیستم")
     parser.add_argument("--host", default="0.0.0.0", help="نشانی شنود سرور")
@@ -35,8 +47,11 @@ def parse_args():
 
 
 def main():
+    """Configure Qt/Persian RTL, start an optional server, and run the GUI."""
     args = parse_args()
     db_path = Path(args.db) if args.db else data_dir() / "qanun.sqlite3"
+    # --fresh-demo is destructive only for the explicitly chosen DB path:
+    # remove the database, WAL/SHM sidecars, and stale single-instance lock.
     if args.server and args.fresh_demo:
         for suffix in ("", "-wal", "-shm", ".lock"):
             Path(str(db_path) + suffix).unlink(missing_ok=True)
@@ -49,6 +64,8 @@ def main():
     translator = QTranslator(app)
     if translator.load("qtbase_fa", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
         app.installTranslator(translator)
+    # Server mode holds a per-database lock so two processes cannot compete
+    # for the same SQLite file; client mode never opens the database directly.
     lock = None
     server = None
     if args.server:
@@ -72,6 +89,7 @@ def main():
     else:
         address = args.connect or "127.0.0.1:8765"
     base = address if address.startswith(("http://", "https://")) else f"http://{address}"
+    # The same GUI is used in both modes; only the Client target differs.
     window = MainWindow(Client(base))
     window.show()
     code = app.exec()

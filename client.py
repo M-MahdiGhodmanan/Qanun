@@ -1,4 +1,9 @@
-"""Small JSON client for the central Qanun service."""
+"""Small JSON client for the central Qanun service.
+
+The client sends ``{"cmd", "token", "payload"}`` to ``/rpc`` and translates
+both transport failures and server error envelopes into ``QanunError`` so
+the GUI can show a single consistent error path.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +15,12 @@ from service import QanunError
 
 
 class Client:
+    """Stateful RPC client holding the current session token and user.
+
+    ``base_url`` may be a host:port address or a full http(s) URL. The most
+    recent server revision returned by any successful call is cached locally.
+    """
+
     def __init__(self, base_url, timeout=20):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -18,6 +29,11 @@ class Client:
         self.revision = None
 
     def call(self, command, **payload):
+        """Invoke one RPC command and return its ``data`` field.
+
+        Raises ``QanunError`` for network/timeout errors and for server-side
+        ``ok=False`` responses. A successful call updates ``self.revision``.
+        """
         body = json.dumps({"cmd": command, "token": self.token, "payload": payload},
                           ensure_ascii=False).encode("utf-8")
         request = Request(self.base_url + "/rpc", data=body,
@@ -34,16 +50,19 @@ class Client:
         return result.get("data")
 
     def login(self, username, password):
+        """Authenticate a staff account and remember its token/user."""
         data = self.call("auth.login", username=username, password=password)
         self.token, self.user = data["token"], data["user"]
         return self.user
 
     def patient_login(self, national_id):
+        """Identify a patient by national ID and remember the session."""
         data = self.call("auth.patient", national_id=national_id)
         self.token, self.user = data["token"], data["user"]
         return self.user
 
     def logout(self):
+        """Best-effort server logout, then always clear local session state."""
         if self.token:
             try:
                 self.call("auth.logout")
@@ -53,6 +72,7 @@ class Client:
         self.user = None
 
     def server_revision(self):
+        """Poll ``/revision`` for refresh checks; return ``None`` if unreachable."""
         try:
             with urlopen(self.base_url + "/revision", timeout=5) as response:
                 return json.loads(response.read().decode("utf-8")).get("revision")

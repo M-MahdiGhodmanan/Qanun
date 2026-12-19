@@ -5,10 +5,33 @@
 -- The central application commits each business command, audit entries and one
 -- revision together. On the LAN, clients call that service. Existing databases
 -- are outside the scope of this design file.
+--
+-- Schema map
+-- ----------
+-- Identity/catalogue : users, storage_profiles, drugs, drug_substitutions
+-- Warehouse          : storage_locations, location_profiles, batches
+-- Sales/operations   : sales_invoices, invoice_lines, non_sale_exits,
+--                      customer_returns, waste_records
+-- Communication/audit: audit_events, notifications, notification_recipients,
+--                      notification_replies, work_reports, store_state
+-- Derived views      : compatible_shelves, batch_balances, invoice_totals,
+--                      work_report_delivery, publication_issues
+-- Guard triggers     : role, stock, expiry, price, privacy-adjacent facts,
+--                      immutability, and monotone revision enforcement
+--
+-- Critical invariants enforced below:
+-- * Stock is derived in batch_balances from receipts minus sales, exits,
+--   finalized direct waste, plus restocked customer returns. Pending waste
+--   requests deliberately do not reserve or deduct stock until approved.
+-- * A receipt's historical fields are immutable; movements are separate rows.
+-- * FEFO ordering is (expiry_date, received_at, receipt_id).
+-- * Sale and return triggers re-check shelf/expiry/price rules at insert time.
 PRAGMA foreign_keys = ON;
 PRAGMA recursive_triggers = ON;
 BEGIN;
 
+-- Users: staff authenticate with username/password; patients are identified
+-- by a ten-digit national ID and deliberately have no password hash.
 CREATE TABLE users (
     user_id       INTEGER PRIMARY KEY,
     role          TEXT NOT NULL CHECK (role IN ('manager','pharmacist','warehouseKeeper','patient')),
@@ -25,11 +48,14 @@ CREATE TABLE users (
     )
 ) STRICT;
 
+-- Storage profiles describe temperature/environment requirements for drugs.
 CREATE TABLE storage_profiles (
     profile_id INTEGER PRIMARY KEY,
     conditions TEXT NOT NULL UNIQUE CHECK (length(trim(conditions)) > 0)
 ) STRICT;
 
+-- Drug catalogue: one row per sellable product, with pricing and stock policy.
+-- official_price = NULL means the drug exists but cannot be sold yet.
 CREATE TABLE drugs (
     drug_id            INTEGER PRIMARY KEY,
     drug_code          TEXT NOT NULL UNIQUE CHECK (length(trim(drug_code)) > 0),
@@ -47,6 +73,7 @@ CREATE TABLE drugs (
     is_active          INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1))
 ) STRICT;
 
+-- Substitution links are unordered pairs; direction controls visibility.
 CREATE TABLE drug_substitutions (
     original_drug_id    INTEGER NOT NULL REFERENCES drugs(drug_id),
     alternative_drug_id INTEGER NOT NULL REFERENCES drugs(drug_id),
@@ -59,6 +86,7 @@ CREATE UNIQUE INDEX substitution_unordered_pair ON drug_substitutions (
     min(original_drug_id,alternative_drug_id), max(original_drug_id,alternative_drug_id)
 );
 
+-- Physical warehouse hierarchy: warehouse -> section -> shelf.
 CREATE TABLE storage_locations (
     location_id INTEGER PRIMARY KEY,
     name        TEXT NOT NULL CHECK (length(trim(name)) > 0),
@@ -66,12 +94,15 @@ CREATE TABLE storage_locations (
     description TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
+-- A shelf may accept one or more storage profiles (compatible drugs).
 CREATE TABLE location_profiles (
     location_id INTEGER NOT NULL REFERENCES storage_locations(location_id),
     profile_id  INTEGER NOT NULL REFERENCES storage_profiles(profile_id),
     PRIMARY KEY (location_id,profile_id)
 ) STRICT;
 
+-- Batches (receipts): the immutable intake fact. Remaining quantity is
+-- computed by batch_balances so every movement stays separately auditable.
 CREATE TABLE batches (
     receipt_id    INTEGER PRIMARY KEY,
     drug_id       INTEGER NOT NULL REFERENCES drugs(drug_id),
@@ -88,6 +119,7 @@ CREATE TABLE batches (
 ) STRICT;
 CREATE INDEX batches_fefo ON batches(drug_id,expiry_date,received_at,receipt_id);
 
+-- Sales headers and lines. The header groups one atomic sale transaction.
 CREATE TABLE sales_invoices (
     invoice_no TEXT PRIMARY KEY CHECK (length(trim(invoice_no)) > 0),
     issued_at  TEXT NOT NULL CHECK (datetime(issued_at,'+0 seconds') IS issued_at),
@@ -95,6 +127,7 @@ CREATE TABLE sales_invoices (
     patient_id INTEGER REFERENCES users(user_id)
 ) STRICT;
 
+-- Sold lines snapshot the lot and shelf at sale time plus approved unit price.
 CREATE TABLE invoice_lines (
     line_id          INTEGER PRIMARY KEY,
     invoice_no       TEXT NOT NULL REFERENCES sales_invoices(invoice_no),
@@ -108,6 +141,8 @@ CREATE TABLE invoice_lines (
 CREATE INDEX lines_by_batch ON invoice_lines(receipt_id);
 CREATE INDEX lines_by_invoice ON invoice_lines(invoice_no);
 
+-- Ordinary non-sale withdrawals (internal use, transfer, etc.). Waste has
+-- its own workflow and is rejected by the service on this path.
 CREATE TABLE non_sale_exits (
     exit_id        INTEGER PRIMARY KEY,
     receipt_id     INTEGER NOT NULL REFERENCES batches(receipt_id),
@@ -120,6 +155,8 @@ CREATE TABLE non_sale_exits (
 ) STRICT;
 CREATE INDEX exits_by_batch ON non_sale_exits(receipt_id);
 
+-- Customer returns reference the original sale line. Outcome is restock for
+-- sound, unexpired items; damaged or expired items become waste.
 CREATE TABLE customer_returns (
     return_id     INTEGER PRIMARY KEY,
     line_id       INTEGER NOT NULL REFERENCES invoice_lines(line_id),
@@ -132,6 +169,8 @@ CREATE TABLE customer_returns (
 ) STRICT;
 CREATE INDEX returns_by_line ON customer_returns(line_id);
 
+-- Waste workflow: pharmacists submit pending requests; managers finalize
+-- them or post direct final waste. Pending rows do not affect stock yet.
 CREATE TABLE waste_records (
     waste_id         INTEGER PRIMARY KEY,
     receipt_id       INTEGER NOT NULL REFERENCES batches(receipt_id),
@@ -148,6 +187,8 @@ CREATE TABLE waste_records (
 ) STRICT;
 CREATE INDEX waste_by_batch ON waste_records(receipt_id);
 
+-- Append-only audit trail for authentication, admin, stock, and money
+-- movements. quantity_delta always references a batch receipt.
 CREATE TABLE audit_events (
     event_id       INTEGER PRIMARY KEY,
     actor_id       INTEGER NOT NULL REFERENCES users(user_id),
@@ -160,6 +201,7 @@ CREATE TABLE audit_events (
     CHECK (quantity_delta IS NULL OR receipt_id IS NOT NULL)
 ) STRICT;
 
+-- Internal manager-to-staff notices and their recipient-scoped thread.
 CREATE TABLE notifications (
     notice_id INTEGER PRIMARY KEY,
     sender_id INTEGER NOT NULL REFERENCES users(user_id),
@@ -167,12 +209,14 @@ CREATE TABLE notifications (
     sent_at   TEXT NOT NULL CHECK (datetime(sent_at,'+0 seconds') IS sent_at)
 ) STRICT;
 
+-- Recipient membership: controls read access, replies, and work reports.
 CREATE TABLE notification_recipients (
     notice_id INTEGER NOT NULL REFERENCES notifications(notice_id),
     user_id   INTEGER NOT NULL REFERENCES users(user_id),
     PRIMARY KEY (notice_id,user_id)
 ) STRICT;
 
+-- Replies can only be written by a listed recipient.
 CREATE TABLE notification_replies (
     reply_id  INTEGER PRIMARY KEY,
     notice_id INTEGER NOT NULL,
@@ -182,6 +226,7 @@ CREATE TABLE notification_replies (
     FOREIGN KEY (notice_id,author_id) REFERENCES notification_recipients(notice_id,user_id)
 ) STRICT;
 
+-- Work reports submitted by a recipient in response to a notice.
 CREATE TABLE work_reports (
     report_id    INTEGER PRIMARY KEY,
     notice_id    INTEGER NOT NULL,
@@ -191,20 +236,25 @@ CREATE TABLE work_reports (
     FOREIGN KEY (notice_id,author_id) REFERENCES notification_recipients(notice_id,user_id)
 ) STRICT;
 
+-- Single-row shared revision. Every outermost transaction increments it,
+-- allowing desktop clients to cheaply discover that data changed.
 CREATE TABLE store_state (
     state_id INTEGER PRIMARY KEY CHECK (state_id = 1),
     revision INTEGER NOT NULL CHECK (revision >= 0)
 ) STRICT;
 INSERT INTO store_state(state_id,revision) VALUES (1,0);
 
+-- VIEWS -------------------------------------------------------------------
+-- Compatibility lookup: shelf locations whose profile matches the drug.
 CREATE VIEW compatible_shelves AS
 SELECT d.drug_id, l.location_id AS shelf_id
 FROM drugs AS d
 JOIN location_profiles AS p ON p.profile_id = d.storage_profile_id
 JOIN storage_locations AS l ON l.location_id = p.location_id AND l.kind = 'shelf';
 
--- Separate aggregates avoid multiplying quantities when a receipt has many
--- sales, returns and exits. The audit trail is not another source of stock.
+-- On-hand quantity per receipt. Aggregates are separate subqueries to avoid
+-- row multiplication when a batch has many movements. Audit rows are not a
+-- stock source; only business movement tables are counted.
 CREATE VIEW batch_balances AS
 SELECT b.receipt_id, b.received_qty
     - COALESCE((SELECT SUM(quantity) FROM invoice_lines WHERE receipt_id=b.receipt_id),0)
@@ -216,17 +266,20 @@ SELECT b.receipt_id, b.received_qty
                 WHERE l.receipt_id=b.receipt_id AND r.outcome='restock'),0) AS physical_qty
 FROM batches AS b;
 
+-- Convenience total used for reporting and consistency checks.
 CREATE VIEW invoice_totals AS
 SELECT h.invoice_no, COALESCE(SUM(l.quantity*l.unit_sale_price),0) AS total_rials
 FROM sales_invoices AS h LEFT JOIN invoice_lines AS l ON h.invoice_no=l.invoice_no
 GROUP BY h.invoice_no;
 
+-- Joins each work report to the sender who should receive it.
 CREATE VIEW work_report_delivery AS
 SELECT r.report_id,r.notice_id,r.author_id,n.sender_id AS recipient_id,r.body,r.submitted_at
 FROM work_reports AS r JOIN notifications AS n ON n.notice_id=r.notice_id;
 
 -- Required child sets are meaningful at publication, after all rows exist.
 -- The service must roll back if this view returns any row before COMMIT.
+-- Consistency checks intended to return zero rows before a transaction commits.
 CREATE VIEW publication_issues AS
 SELECT 'invoice_without_line' AS rule, h.invoice_no AS record_key
 FROM sales_invoices AS h WHERE NOT EXISTS (SELECT 1 FROM invoice_lines AS l WHERE l.invoice_no=h.invoice_no)
@@ -244,6 +297,11 @@ FROM customer_returns AS r WHERE r.outcome='waste' AND NOT EXISTS
 -- at least one staff recipient per sent notice, one waste record per non-restock
 -- return, matching audit entries, and one increment of store_state.revision.
 
+-- TRIGGERS ----------------------------------------------------------------
+-- The database is a second line of defense: even if a caller bypasses the
+-- service layer, these guards reject role, compatibility, expiry, stock, and
+-- workflow violations. Service-level errors use Persian messages; these SQL
+-- messages are diagnostic invariants.
 CREATE TRIGGER batch_intake_guard BEFORE INSERT ON batches
 BEGIN
     SELECT RAISE(ABORT,'Select one compatible shelf')
@@ -288,6 +346,8 @@ BEGIN
                   WHERE b.shelf_id=OLD.location_id AND d.storage_profile_id=OLD.profile_id);
 END;
 
+-- Sales guards: issuer must be pharmacist/manager, patient link must point to
+-- a patient, and each line must match an active, unexpired, priced receipt.
 CREATE TRIGGER invoice_actors_guard BEFORE INSERT ON sales_invoices
 BEGIN
     SELECT RAISE(ABORT,'The invoice issuer must have the sales role')
@@ -316,6 +376,8 @@ BEGIN
         WHERE l.invoice_no=NEW.invoice_no AND x.drug_id=b.drug_id),0) > d.max_purchase_qty;
 END;
 
+-- Warehouse withdrawal guard: only active, unexpired stock with a balance may
+-- leave through the non-sale path, and only a warehouse keeper may record it.
 CREATE TRIGGER non_sale_exit_guard BEFORE INSERT ON non_sale_exits
 BEGIN
     SELECT RAISE(ABORT,'Ordinary withdrawal requires a warehouse keeper and eligible stock')
@@ -369,6 +431,8 @@ BEGIN
           NEW.quantity > (SELECT physical_qty FROM batch_balances WHERE receipt_id=NEW.receipt_id);
 END;
 
+-- Internal communication guards: managers send, staff receive, and only
+-- listed recipients can reply or report.
 CREATE TRIGGER notice_sender_guard BEFORE INSERT ON notifications
 BEGIN
     SELECT RAISE(ABORT,'Only a manager can send an internal notice')
@@ -395,6 +459,8 @@ BEGIN
                       WHERE u.user_id=NEW.author_id AND u.role<>'patient' AND n.sent_at<=NEW.submitted_at);
 END;
 
+-- Immutability and monotonic revision guards. Historical facts are retained
+-- forever; corrections must be expressed as new movements, not edits/deletes.
 -- Posted facts retain historical quantities, prices, actors and shelf snapshots.
 CREATE TRIGGER batch_facts_immutable
 BEFORE UPDATE OF receipt_id,drug_id,received_by,lot_number,received_at,expiry_date,received_qty,purchase_price,supplier_name ON batches
@@ -447,4 +513,5 @@ BEGIN SELECT RAISE(ABORT,'Posted history is immutable'); END;
 CREATE TRIGGER work_reports_no_delete BEFORE DELETE ON work_reports
 BEGIN SELECT RAISE(ABORT,'Posted history is immutable'); END;
 
+-- All schema objects are created atomically when applied to a new database.
 COMMIT;

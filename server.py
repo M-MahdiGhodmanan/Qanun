@@ -1,4 +1,10 @@
-"""Central JSON service that owns the Qanun SQLite database."""
+"""Central JSON service that owns the Qanun SQLite database.
+
+The manager machine runs this threaded HTTP server. Desktop clients connect
+over the local network and call dotted RPC commands such as ``sales.commit``.
+Sessions live only in memory and expire after ``SESSION_SECONDS``; the server
+is intended for a trusted pharmacy LAN and does not provide TLS.
+"""
 
 from __future__ import annotations
 
@@ -15,10 +21,18 @@ from database import Database
 from service import PermissionDenied, QanunError, Service
 
 
+# Absolute session lifetime from login (12 hours). Tokens are random URL-safe
+# strings and are invalidated on logout or after a database restore.
 SESSION_SECONDS = 12 * 60 * 60
 
 
 class Api:
+    """Transport-independent RPC dispatcher plus in-memory session store.
+
+    Keeping dispatch separate from the HTTP handler makes authentication and
+    error classification directly testable without opening a socket.
+    """
+
     def __init__(self, db, service):
         self.db = db
         self.service = service
@@ -26,18 +40,22 @@ class Api:
         self.lock = threading.Lock()
 
     def _ok(self, data):
+        """Wrap a successful response with the current shared revision."""
         return {"ok": True, "data": data, "revision": self.db.revision()}
 
     def _error(self, code, message):
+        """Return the stable JSON error envelope consumed by ``Client``."""
         return {"ok": False, "error": {"code": code, "message": message}}
 
     def _token(self, user):
+        """Issue an unguessable session token bound to a public user record."""
         token = secrets.token_urlsafe(32)
         with self.lock:
             self.sessions[token] = {"user": user, "expires": time.time() + SESSION_SECONDS}
         return token
 
     def _actor(self, token):
+        """Resolve a live token to an actor, rejecting missing/expired sessions."""
         if not isinstance(token, str) or not token:
             raise PermissionDenied("ابتدا وارد سامانه شوید.")
         with self.lock:
@@ -48,6 +66,14 @@ class Api:
             return dict(entry["user"])
 
     def dispatch(self, token, cmd, payload):
+        """Authenticate and execute one RPC command.
+
+        Public commands are limited to ``auth.login`` and ``auth.patient``.
+        Every other command requires a valid token. Dotted command names map
+        to ``Service`` snake_case methods; private helpers and ``seed_demo``
+        are not remotely callable. ``backup.import`` clears all sessions after
+        restoring a snapshot because user identities may no longer match.
+        """
         try:
             if not isinstance(cmd, str) or not isinstance(payload, dict):
                 raise QanunError("درخواست معتبر نیست.")
@@ -101,12 +127,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        """Serve liveness and revision polling without authentication."""
         if self.path in ("/health", "/revision"):
             self._send({"ok": True, "revision": self.api.db.revision()})
         else:
             self._send({"ok": False, "error": {"code": "not_found", "message": "مسیر نامعتبر"}}, 404)
 
     def do_POST(self):
+        """Decode one JSON-RPC body and write the JSON response."""
         if self.path != "/rpc":
             self._send({"ok": False, "error": {"code": "not_found", "message": "مسیر نامعتبر"}}, 404)
             return
@@ -121,6 +149,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server:
+    """Own the database, RPC API, and threaded HTTP listener.
+
+    ``port=0`` asks the OS for a free port, which keeps tests isolated from
+    the default 8765 port and from other running instances.
+    """
+
     def __init__(self, db_path, host="127.0.0.1", port=8765, demo=False):
         self.db = Database(db_path)
         self.service = Service(self.db)
@@ -137,11 +171,13 @@ class Server:
         return self.httpd.server_address[1]
 
     def start(self):
+        """Start serving in a daemon thread and return ``self`` for chaining."""
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         return self
 
     def stop(self):
+        """Stop accepting requests, join the server thread, and close SQLite."""
         self.httpd.shutdown()
         self.httpd.server_close()
         if self.thread is not None:
