@@ -1,4 +1,4 @@
-"""Build the Qanun one-file executable with PyInstaller.
+r"""Build the Qanun one-file executable with PyInstaller.
 
 Run inside the project virtual environment after installing requirements:
     .\.venv\Scripts\python.exe build.py
