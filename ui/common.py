@@ -44,11 +44,11 @@ CONDITION_NAMES = {"sound": "سالم", "damaged": "آسیب‌دیده"}
 OPERATION_NAMES = {
     "login": "ورود", "logout": "خروج", "sale": "فروش", "receipt": "ورود کالا",
     "non_sale_exit": "خروج غیرفروش", "return": "مرجوعی", "waste_request": "درخواست ضایعات",
-    "waste_finalize": "تأیید ضایعات", "waste_direct": "ضایعات مستقیم",
+    "waste_final": "تأیید ضایعات", "waste_create": "ضایعات مستقیم",
     "price_change": "تغییر قیمت", "drug_create": "ثبت دارو", "drug_update": "ویرایش دارو",
     "drug_archive": "غیرفعال‌سازی دارو", "substitution_set": "تعریف جایگزین",
     "substitution_remove": "حذف جایگزین", "user_create": "ایجاد کاربر",
-    "user_update": "ویرایش کاربر", "shelf_create": "ثبت قفسه", "batch_move": "جابه‌جایی سری",
+    "user_update": "ویرایش کاربر", "location_create": "ثبت محل", "batch_move": "جابه‌جایی سری",
     "notice_send": "ارسال پیام", "notice_reply": "پاسخ پیام", "work_report": "گزارش کار",
     "patient_login": "ورود بیمار", "backup_import": "بازیابی پشتیبان",
     "backup_export": "تهیهٔ پشتیبان",
