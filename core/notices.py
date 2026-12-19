@@ -46,7 +46,7 @@ class NoticesMixin(ServiceBase):
                           WHERE w.notice_id=n.notice_id AND w.author_id=?) AS reported
                    FROM notifications n JOIN notification_recipients m ON m.notice_id=n.notice_id
                    JOIN users u ON u.user_id=n.sender_id
-                   WHERE m.user_id=? ORDER BY n.sent_at DESC""",
+                   WHERE m.user_id=? ORDER BY n.sent_at DESC, n.notice_id DESC""",
                 (actor["user_id"], actor["user_id"], actor["user_id"]))
             return [dict(row) for row in rows]
 
@@ -62,7 +62,7 @@ class NoticesMixin(ServiceBase):
                     JOIN users u ON u.user_id=m.user_id WHERE m.notice_id=n.notice_id) AS recipients,
                    (SELECT COUNT(*) FROM notification_replies r WHERE r.notice_id=n.notice_id) AS replies,
                    (SELECT COUNT(*) FROM work_reports w WHERE w.notice_id=n.notice_id) AS reports
-                   FROM notifications n WHERE n.sender_id=? ORDER BY n.sent_at DESC""",
+                   FROM notifications n WHERE n.sender_id=? ORDER BY n.sent_at DESC, n.notice_id DESC""",
                 (actor["user_id"],))
             return [dict(row) for row in rows]
 

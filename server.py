@@ -135,12 +135,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """Decode one JSON-RPC body and write the JSON response."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        # Always drain the body first. Sending a response with unread request
+        # bytes makes Windows reset the socket before the client reads it.
+        body = self.rfile.read(length) if length > 0 else b""
         if self.path != "/rpc":
             self._send({"ok": False, "error": {"code": "not_found", "message": "مسیر نامعتبر"}}, 404)
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            request = json.loads(self.rfile.read(length) or b"{}")
+            request = json.loads(body or b"{}")
+            if not isinstance(request, dict):
+                # The RPC envelope must be a JSON object; reject arrays/scalars
+                # here so they receive the same stable error envelope as bad JSON.
+                raise ValueError("RPC request must be a JSON object")
             response = self.api.dispatch(request.get("token"), request.get("cmd"),
                                          request.get("payload") or {})
         except (ValueError, json.JSONDecodeError):
