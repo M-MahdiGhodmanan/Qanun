@@ -244,6 +244,14 @@ CREATE TABLE store_state (
 ) STRICT;
 INSERT INTO store_state(state_id,revision) VALUES (1,0);
 
+-- Stable public identity for LAN discovery and client confirmation. The
+-- server owns this row; clients only read it through /health and discovery.
+CREATE TABLE server_meta (
+    server_id    TEXT PRIMARY KEY CHECK (length(trim(server_id)) > 0),
+    display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+    created_at   TEXT NOT NULL CHECK (datetime(created_at,'+0 seconds') IS created_at)
+) STRICT;
+
 -- VIEWS -------------------------------------------------------------------
 -- Compatibility lookup: shelf locations whose profile matches the drug.
 CREATE VIEW compatible_shelves AS

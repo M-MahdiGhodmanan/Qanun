@@ -18,6 +18,9 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from database import Database
+from discovery import (
+    APP_VERSION, DISCOVERY_PORT, PROTOCOL_VERSION, DiscoveryResponder,
+)
 from service import PermissionDenied, QanunError, Service
 
 
@@ -46,6 +49,19 @@ class Api:
     def _error(self, code, message):
         """Return the stable JSON error envelope consumed by ``Client``."""
         return {"ok": False, "error": {"code": code, "message": message}}
+
+    def health(self):
+        """Return public server metadata without filesystem or secret details."""
+        meta = self.db.server_meta()
+        return {
+            "ok": True,
+            "revision": self.db.revision(),
+            "server_id": meta["server_id"],
+            "display_name": meta["display_name"],
+            "protocol": PROTOCOL_VERSION,
+            "app_version": APP_VERSION,
+            "db_label": self.db.path.name,
+        }
 
     def _token(self, user):
         """Issue an unguessable session token bound to a public user record."""
@@ -128,7 +144,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """Serve liveness and revision polling without authentication."""
-        if self.path in ("/health", "/revision"):
+        if self.path == "/health":
+            self._send(self.api.health())
+        elif self.path == "/revision":
             self._send({"ok": True, "revision": self.api.db.revision()})
         else:
             self._send({"ok": False, "error": {"code": "not_found", "message": "مسیر نامعتبر"}}, 404)
@@ -165,16 +183,30 @@ class Server:
     the default 8765 port and from other running instances.
     """
 
-    def __init__(self, db_path, host="127.0.0.1", port=8765, demo=False):
+    def __init__(self, db_path, host="127.0.0.1", port=8765, demo=False,
+                 discovery_port=DISCOVERY_PORT, display_name=None,
+                 enable_discovery=True, discovery_host="0.0.0.0"):
         self.db = Database(db_path)
-        self.service = Service(self.db)
-        if demo:
-            self.service.seed_demo()
-        self.api = Api(self.db, self.service)
-        handler = type("BoundHandler", (Handler,), {"api": self.api})
-        self.httpd = ThreadingHTTPServer((host, port), handler)
+        try:
+            if display_name is not None:
+                self.db.ensure_server_meta(display_name)
+            self.service = Service(self.db)
+            if demo:
+                self.service.seed_demo()
+            self.api = Api(self.db, self.service)
+            handler = type("BoundHandler", (Handler,), {"api": self.api})
+            self.httpd = ThreadingHTTPServer((host, port), handler)
+        except Exception:
+            # A failed bind or seed must not leak the SQLite connection when
+            # the caller reports the startup error and exits.
+            self.db.close()
+            raise
         self.httpd.daemon_threads = True
         self.thread = None
+        self.discovery = None
+        self.discovery_port = discovery_port if enable_discovery else None
+        self._enable_discovery = enable_discovery
+        self._discovery_host = discovery_host
 
     @property
     def port(self):
@@ -184,12 +216,46 @@ class Server:
         """Start serving in a daemon thread and return ``self`` for chaining."""
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+        if self._enable_discovery:
+            # UDP discovery is optional: a busy discovery port must not prevent
+            # the HTTP server from serving clients on the configured TCP port.
+            responder = DiscoveryResponder(
+                self._discovery_metadata,
+                host=self._discovery_host,
+                port=self.discovery_port if self.discovery_port is not None else 0,
+            )
+            try:
+                responder.start()
+            except (OSError, OverflowError, ValueError) as error:
+                logging.warning("UDP discovery responder did not start: %s", error)
+                self.discovery_port = None
+            else:
+                self.discovery = responder
+                self.discovery_port = responder.port
         return self
+
+    def _discovery_metadata(self):
+        """Return only public metadata for UDP discovery replies."""
+        meta = self.db.server_meta()
+        return {
+            "protocol": PROTOCOL_VERSION,
+            "server_id": meta["server_id"],
+            "display_name": meta["display_name"],
+            "db_label": self.db.path.name,
+            "tcp_port": self.port,
+            "app_version": APP_VERSION,
+        }
 
     def stop(self):
         """Stop accepting requests, join the server thread, and close SQLite."""
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        # Stop the responder first so clients cannot discover a server that is
+        # already shutting down.
+        if self.discovery is not None:
+            self.discovery.stop()
+            self.discovery = None
         if self.thread is not None:
+            self.httpd.shutdown()
             self.thread.join(timeout=5)
+            self.thread = None
+        self.httpd.server_close()
         self.db.close()

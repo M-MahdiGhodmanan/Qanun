@@ -13,12 +13,14 @@ import hmac
 import os
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 
 SCHEMA = Path(__file__).with_name("schema.sql")
+DEFAULT_DISPLAY_NAME = "قانون — داروخانه"
 # PBKDF2-HMAC-SHA256 work factor used for all newly stored password hashes.
 PASSWORD_ROUNDS = 600_000
 # Tables that must exist before a backup is accepted for restore. This is a
@@ -82,6 +84,7 @@ class Database:
             self._initialize()
             self.ensure_profiles()
             self.ensure_admin()
+            self.ensure_server_meta()
 
     def _connect(self):
         """Open the shared connection with explicit transaction and FK control.
@@ -124,6 +127,72 @@ class Database:
             conn.execute(
                 "INSERT INTO users(role, full_name, username, password_hash) VALUES ('manager',?,?,?)",
                 ("مدیر سامانه", "admin", hash_password("admin123")))
+
+    def ensure_server_meta(self, display_name=None):
+        """Create or migrate the single stable server identity row.
+
+        Older databases and backups do not contain ``server_meta``. Migration
+        creates the table and inserts one UUID once, without changing the
+        business revision. An explicit display name updates the label while
+        preserving the server identity.
+        """
+        cleaned = None
+        if display_name is not None:
+            if not isinstance(display_name, str) or not display_name.strip():
+                raise ValueError("نام نمایشی سرور نمی‌تواند خالی باشد.")
+            cleaned = display_name.strip()
+        with self.lock:
+            # Keep migration outside a business transaction: server identity is
+            # infrastructure metadata and must not advance the shared revision.
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS server_meta (
+                    server_id TEXT PRIMARY KEY CHECK (length(trim(server_id)) > 0),
+                    display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+                    created_at TEXT NOT NULL CHECK (datetime(created_at,'+0 seconds') IS created_at)
+                ) STRICT""")
+            row = self.conn.execute(
+                """SELECT server_id, display_name, created_at FROM server_meta
+                   ORDER BY created_at, server_id LIMIT 1""").fetchone()
+            if row is None:
+                server_id = str(uuid.uuid4())
+                self.conn.execute(
+                    "INSERT INTO server_meta(server_id, display_name, created_at) VALUES (?,?,?)",
+                    (server_id, cleaned or DEFAULT_DISPLAY_NAME, now_text()))
+            elif cleaned is not None and cleaned != row["display_name"]:
+                self.conn.execute(
+                    "UPDATE server_meta SET display_name=? WHERE server_id=?",
+                    (cleaned, row["server_id"]))
+            row = self.conn.execute(
+                """SELECT server_id, display_name, created_at FROM server_meta
+                   ORDER BY created_at, server_id LIMIT 1""").fetchone()
+            return dict(row)
+
+    def server_meta(self):
+        """Return the public server identity, migrating old databases if needed."""
+        with self.lock:
+            exists = self.conn.execute(
+                """SELECT 1 FROM sqlite_master
+                   WHERE type='table' AND name='server_meta'""").fetchone()
+            row = None
+            if exists is not None:
+                row = self.conn.execute(
+                    """SELECT server_id, display_name, created_at FROM server_meta
+                       ORDER BY created_at, server_id LIMIT 1""").fetchone()
+            if row is None:
+                return self.ensure_server_meta()
+            return dict(row)
+
+    def server_id(self):
+        """Return the stable UUID identifying this database/server."""
+        return self.server_meta()["server_id"]
+
+    def display_name(self):
+        """Return the public display name shown to LAN clients."""
+        return self.server_meta()["display_name"]
+
+    def set_display_name(self, display_name):
+        """Update the public display name without changing the server UUID."""
+        return self.ensure_server_meta(display_name)
 
     @contextmanager
     def read(self):
@@ -223,6 +292,9 @@ class Database:
                     Path(str(self.path) + suffix).unlink(missing_ok=True)
                 os.replace(temporary, self.path)
                 self.conn = self._connect()
+                # Old snapshots may predate server_meta; recreate it after the
+                # replacement so the restored database is immediately usable.
+                self.ensure_server_meta()
                 self.conn.execute("UPDATE store_state SET revision = revision + 1 WHERE state_id = 1")
             except BaseException:
                 if previous.exists():

@@ -71,6 +71,20 @@ class Client:
         self.token = None
         self.user = None
 
+    def health(self, timeout=None):
+        """Fetch public server metadata from ``/health`` with validation."""
+        request_timeout = self.timeout if timeout is None else timeout
+        try:
+            with urlopen(self.base_url + "/health", timeout=request_timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except (URLError, OSError, TimeoutError, ValueError) as error:
+            raise QanunError(f"ارتباط با سرور برقرار نشد: {self.base_url}") from error
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise QanunError("پاسخ سلامت سرور معتبر نیست.")
+        if result.get("revision") is not None:
+            self.revision = result.get("revision")
+        return result
+
     def server_revision(self):
         """Poll ``/revision`` for refresh checks; return ``None`` if unreachable."""
         try:
