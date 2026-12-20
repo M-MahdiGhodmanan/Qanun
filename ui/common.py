@@ -55,6 +55,10 @@ OPERATION_NAMES = {
 }
 
 
+LAST_SERVER_URL_KEY = "last_server_url"
+LAST_SERVER_ID_KEY = "last_server_id"
+
+
 PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
 
 
@@ -92,6 +96,45 @@ def base_url(text):
     if ":" not in text.split("://", 1)[1]:
         text += ":8765"
     return text
+
+
+def save_last_server(settings, url, server_id):
+    """Remember only the selected server URL and stable identity."""
+    if settings is None:
+        return
+    settings.setValue(LAST_SERVER_URL_KEY, str(url or ""))
+    settings.setValue(LAST_SERVER_ID_KEY, str(server_id or ""))
+    sync = getattr(settings, "sync", None)
+    if callable(sync):
+        sync()
+
+
+def load_last_server(settings):
+    """Return ``(last_server_url, last_server_id)`` from settings."""
+    if settings is None:
+        return "", ""
+    url = settings.value(LAST_SERVER_URL_KEY, "") or ""
+    server_id = settings.value(LAST_SERVER_ID_KEY, "") or ""
+    return str(url), str(server_id)
+
+
+def format_server(server):
+    """Format one discovered server for the login selector."""
+    if not isinstance(server, dict):
+        return str(server)
+    name = server.get("display_name") or server.get("name") or "سرور قانون"
+    address = server.get("address")
+    if not address:
+        host = server.get("host") or ""
+        port = server.get("port") or server.get("tcp_port") or 8765
+        address = f"{host}:{port}" if host else str(server.get("url") or "")
+    label = server.get("db_label") or ""
+    parts = [str(name)]
+    if address:
+        parts.append(str(address))
+    if label:
+        parts.append(str(label))
+    return " — ".join(parts)
 
 
 def make_table(columns):

@@ -39,9 +39,13 @@ class _Emitter(QObject):
 
 class MainWindow(QMainWindow):
     """Application shell that owns the login flow, role navigation, and async RPC calls."""
-    def __init__(self, client):
+
+    def __init__(self, client=None, auto_discover=False, default_address=""):
         super().__init__()
+        # ``client`` is supplied in manager/--connect mode. Client auto mode
+        # starts without a server and lets LoginPage discover and create one.
         self.client = client
+        self.auto_discover = bool(auto_discover and client is None)
         self.user = None
         self.shell = None
         self.rev = None
@@ -50,7 +54,10 @@ class MainWindow(QMainWindow):
         self.job_ids = itertools.count(1)
         self.emitter = _Emitter()
         self.emitter.signal.connect(self._finished)
-        self.default_address = client.base_url.replace("http://", "").replace("https://", "")
+        if client is not None:
+            self.default_address = client.base_url.replace("http://", "").replace("https://", "")
+        else:
+            self.default_address = default_address or ""
         self.setWindowTitle("قانون — سامانهٔ داروخانه")
         self.resize(1360, 860)
         self.stack = QStackedWidget()
@@ -61,7 +68,12 @@ class MainWindow(QMainWindow):
         self.timer.setInterval(5000)
         self.timer.timeout.connect(self.poll)
         self.timer.start()
-        self.statusBar().showMessage("برای ورود، نشانی سرور و اطلاعات حساب را وارد کنید.")
+        if self.auto_discover:
+            self.statusBar().showMessage("در حال جستجوی سرور روی شبکهٔ محلی…")
+        elif self.default_address:
+            self.statusBar().showMessage("برای ورود، اطلاعات حساب را وارد کنید.")
+        else:
+            self.statusBar().showMessage("برای ورود، نشانی سرور و اطلاعات حساب را وارد کنید.")
 
     def run(self, work, done):
         # RPC calls can block on the network, so run them off the GUI thread.
@@ -104,6 +116,9 @@ class MainWindow(QMainWindow):
         return dialog.values() if dialog.exec() == QDialog.Accepted else None
 
     def attach(self, user):
+        if self.client is None:
+            # Defensive guard: the login flow always creates a client first.
+            return
         self.user = user
         self.rev = self.client.revision
         self.build_shell()
@@ -194,7 +209,7 @@ class MainWindow(QMainWindow):
     def poll(self):
         # Poll the lightweight revision counter; never auto-refresh a page
         # while a poll or a write request is already in flight.
-        if not self.client.token or self.polling or self.user is None:
+        if self.client is None or not self.client.token or self.polling or self.user is None:
             return
         self.polling = True
 
@@ -215,10 +230,18 @@ class MainWindow(QMainWindow):
         self.run(self.client.server_revision, done)
 
     def logout(self):
+        if self.client is None:
+            self.user = None
+            self.login.reset()
+            self.stack.setCurrentWidget(self.login)
+            return
+        client = self.client
+
         def done(_result=None, _error=None):
             # Clear local credentials even if the logout RPC fails; a stale
             # token must never keep the shell accessible on a shared machine.
-            self.client.token = None
+            client.token = None
+            client.user = None
             self.user = None
             self.rev = None
             if self.shell is not None:
@@ -229,4 +252,11 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentWidget(self.login)
             self.statusBar().showMessage("از سامانه خارج شدید.")
 
-        self.run(lambda: self.client.logout(), done)
+        self.run(lambda: client.logout(), done)
+
+    def show_notice(self, text):
+        """Show a non-blocking notice on the login page and status bar."""
+        if not text:
+            return
+        self.login.show_notice(text)
+        self.statusBar().showMessage(str(text), 15000)
