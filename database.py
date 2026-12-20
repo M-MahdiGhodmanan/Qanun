@@ -76,6 +76,8 @@ class Database:
 
     def __init__(self, path, initialize=True):
         self.path = Path(path)
+        if str(self.path).startswith(("\\\\", "//")):
+            raise ValueError("پایگاه دادهٔ مدیر باید روی همین رایانه ذخیره شود، نه روی مسیر شبکه‌ای.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.depth = 0
@@ -83,8 +85,8 @@ class Database:
         if initialize:
             self._initialize()
             self.ensure_profiles()
-            self.ensure_admin()
             self.ensure_server_meta()
+            self.ensure_admin_constraint()
 
     def _connect(self):
         """Open the shared connection with explicit transaction and FK control.
@@ -119,14 +121,81 @@ class Database:
                                "اتاق خشک (۱۵ تا ۲۵ درجه)"):
                 conn.execute("INSERT INTO storage_profiles(conditions) VALUES (?)", (conditions,))
 
-    def ensure_admin(self):
-        """Create the bootstrap manager account when no manager exists yet."""
-        if self.conn.execute("SELECT COUNT(*) FROM users WHERE role='manager'").fetchone()[0]:
-            return
-        with self.transaction() as conn:
-            conn.execute(
-                "INSERT INTO users(role, full_name, username, password_hash) VALUES ('manager',?,?,?)",
-                ("مدیر سامانه", "admin", hash_password("admin123")))
+    def manager_count(self):
+        """Return the number of manager accounts in this database."""
+        with self.read() as conn:
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role='manager'").fetchone()[0])
+
+    def has_manager(self):
+        """Return whether this database already contains an administrator."""
+        with self.read() as conn:
+            return conn.execute(
+                "SELECT 1 FROM users WHERE role='manager' LIMIT 1").fetchone() is not None
+
+    def ensure_admin_constraint(self):
+        """Migrate legacy databases to the one-manager invariant.
+
+        Older Qanun databases could contain more than one manager because the
+        role was editable through staff user management. The migration keeps
+        the oldest manager (lowest ``user_id``), demotes the rest to
+        pharmacist with audit entries, and records a one-time admin notice.
+        Adding the index itself is metadata-only and does not advance the
+        shared business revision.
+        """
+        with self.lock:
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS admin_notices (
+                    notice_id INTEGER PRIMARY KEY,
+                    body TEXT NOT NULL CHECK (length(trim(body)) > 0),
+                    created_at TEXT NOT NULL CHECK (datetime(created_at,'+0 seconds') IS created_at),
+                    acknowledged_at TEXT CHECK (acknowledged_at IS NULL OR datetime(acknowledged_at,'+0 seconds') IS acknowledged_at)
+                ) STRICT""")
+            managers = self.conn.execute(
+                """SELECT user_id, username FROM users
+                   WHERE role='manager' ORDER BY user_id""").fetchall()
+            if len(managers) > 1:
+                keeper = managers[0]
+                demoted = managers[1:]
+                # Demotions are a real business-data correction, so keep the
+                # role changes, audit rows and revision bump in one transaction.
+                with self.transaction() as conn:
+                    for row in demoted:
+                        conn.execute(
+                            "UPDATE users SET role='pharmacist' WHERE user_id=?",
+                            (row["user_id"],))
+                        conn.execute(
+                            """INSERT INTO audit_events(actor_id,occurred_at,operation_type,
+                               description) VALUES (?,?,?,?)""",
+                            (keeper["user_id"], now_text(), "admin_migration",
+                             f"تبدیل نقش مدیر اضافی {row['username']} به داروساز"))
+                    conn.execute(
+                        """CREATE UNIQUE INDEX IF NOT EXISTS one_manager_per_system
+                           ON users(role) WHERE role='manager'""")
+                    conn.execute(
+                        "INSERT INTO admin_notices(body,created_at) VALUES (?,?)",
+                        ("در پایگاه دادهٔ قبلی چند حساب مدیر وجود داشت؛ فقط قدیمی‌ترین "
+                         "مدیر حفظ و بقیه به داروساز تغییر داده شدند.", now_text()))
+                return {"kept": dict(keeper), "demoted": [dict(row) for row in demoted]}
+            self.conn.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS one_manager_per_system
+                   ON users(role) WHERE role='manager'""")
+            return {"kept": dict(managers[0]) if managers else None, "demoted": []}
+
+    def pending_admin_notices(self):
+        """Return unacknowledged migration notices for the local manager."""
+        with self.read() as conn:
+            return [dict(row) for row in conn.execute(
+                """SELECT notice_id, body, created_at FROM admin_notices
+                   WHERE acknowledged_at IS NULL ORDER BY notice_id""")]
+
+    def acknowledge_admin_notice(self, notice_id):
+        """Mark one migration notice as read without changing business data."""
+        with self.lock:
+            self.conn.execute(
+                """UPDATE admin_notices SET acknowledged_at=?
+                   WHERE notice_id=? AND acknowledged_at IS NULL""",
+                (now_text(), int(notice_id)))
 
     def ensure_server_meta(self, display_name=None):
         """Create or migrate the single stable server identity row.
@@ -295,6 +364,9 @@ class Database:
                 # Old snapshots may predate server_meta; recreate it after the
                 # replacement so the restored database is immediately usable.
                 self.ensure_server_meta()
+                # Restored backups may also predate the one-manager invariant.
+                # Normalize them before the live service can accept sessions.
+                self.ensure_admin_constraint()
                 self.conn.execute("UPDATE store_state SET revision = revision + 1 WHERE state_id = 1")
             except BaseException:
                 if previous.exists():
@@ -348,8 +420,6 @@ def seed_demo(db):
 
         pharmacist = staff("pharmacist", "pharma123", "pharmacist", "داروساز شیفت")
         warehouse = staff("warehouse", "store123", "warehouseKeeper", "انباردار")
-        manager = conn.execute("SELECT user_id FROM users WHERE role='manager'").fetchone()[0]
-
         shelves = {}
         for name, supported in (("قفسه A-1", (dry, cool)), ("قفسه B-1", (dry, cool, fridge)),
                                 ("یخچال ۱", (fridge,))):
@@ -392,12 +462,40 @@ def seed_demo(db):
                 (ids[code], shelves[shelf], warehouse, lot, received,
                  (date.today() + timedelta(days=days)).isoformat(), qty, cost, supplier))
 
-        conn.execute(
-            "INSERT INTO notifications(sender_id, body, sent_at) VALUES (?,?,?)",
-            (manager, "شمارش موجودی قفسهٔ B-1 تا پایان هفته انجام شود.", now_text()))
-        notice = conn.execute("SELECT MAX(notice_id) FROM notifications").fetchone()[0]
-        for user in (pharmacist, warehouse):
-            conn.execute("INSERT INTO notification_recipients(notice_id,user_id) VALUES (?,?)",
-                         (notice, user))
+        # A demo manager is optional: on a fresh database the administrator is
+        # created explicitly through the local admin tab later. Keep the demo
+        # staff and catalogue ready, then add the sample notice once a manager
+        # exists so the notice sender trigger remains valid.
+        manager = conn.execute(
+            "SELECT user_id FROM users WHERE role='manager' ORDER BY user_id LIMIT 1").fetchone()
+        if manager is not None:
+            seed_demo_notice_if_needed(conn, manager["user_id"])
 
+    return True
+
+
+def seed_demo_notice_if_needed(conn, manager_id):
+    """Insert the sample demo notice once a manager is available.
+
+    ``seed_demo`` can run before the first administrator is created. This
+    helper is called again by ``auth_admin_setup`` and is intentionally
+    idempotent so the notice is created exactly once.
+    """
+    if conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0]:
+        return False
+    if not conn.execute("SELECT 1 FROM drugs LIMIT 1").fetchone():
+        return False
+    recipients = [row["user_id"] for row in conn.execute(
+        """SELECT user_id FROM users
+           WHERE username IN ('pharmacist','warehouse') ORDER BY user_id""")]
+    if not recipients:
+        return False
+    cursor = conn.execute(
+        "INSERT INTO notifications(sender_id, body, sent_at) VALUES (?,?,?)",
+        (manager_id, "شمارش موجودی قفسهٔ B-1 تا پایان هفته انجام شود.", now_text()))
+    notice = cursor.lastrowid
+    for user_id in recipients:
+        conn.execute(
+            "INSERT INTO notification_recipients(notice_id,user_id) VALUES (?,?)",
+            (notice, user_id))
     return True

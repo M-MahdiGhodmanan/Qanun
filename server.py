@@ -8,6 +8,7 @@ is intended for a trusted pharmacy LAN and does not provide TLS.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import secrets
@@ -21,12 +22,26 @@ from database import Database
 from discovery import (
     APP_VERSION, DISCOVERY_PORT, PROTOCOL_VERSION, DiscoveryResponder,
 )
+from http_transport import open_direct
 from service import PermissionDenied, QanunError, Service
 
 
 # Absolute session lifetime from login (12 hours). Tokens are random URL-safe
 # strings and are invalidated on logout or after a database restore.
 SESSION_SECONDS = 12 * 60 * 60
+
+
+def is_loopback_address(host):
+    """Return whether an HTTP peer address is a loopback address."""
+    value = str(host or "").strip().lower()
+    if value == "localhost":
+        return True
+    if value.startswith("::ffff:"):
+        value = value[7:]
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
 
 
 class Api:
@@ -63,28 +78,37 @@ class Api:
             "db_label": self.db.path.name,
         }
 
-    def _token(self, user):
+    def _token(self, user, local_only=False):
         """Issue an unguessable session token bound to a public user record."""
         token = secrets.token_urlsafe(32)
         with self.lock:
-            self.sessions[token] = {"user": user, "expires": time.time() + SESSION_SECONDS}
+            self.sessions[token] = {
+                "user": user,
+                "expires": time.time() + SESSION_SECONDS,
+                "local_only": bool(local_only),
+            }
         return token
 
-    def _actor(self, token):
+    def _actor(self, token, context=None):
         """Resolve a live token to an actor, rejecting missing/expired sessions."""
         if not isinstance(token, str) or not token:
             raise PermissionDenied("ابتدا وارد سامانه شوید.")
+        local_only = True if context is None else bool(context.get("local_only", False))
         with self.lock:
             entry = self.sessions.get(token)
             if entry is None or entry["expires"] < time.time():
                 self.sessions.pop(token, None)
                 raise PermissionDenied("نشست شما منقضی شده است. دوباره وارد شوید.")
-            return dict(entry["user"])
+            user = dict(entry["user"])
+            if (entry.get("local_only") or user.get("role") == "manager") and not local_only:
+                raise PermissionDenied("نشست مدیر فقط روی دستگاه مدیر معتبر است.")
+            return user
 
-    def dispatch(self, token, cmd, payload):
+    def dispatch(self, token, cmd, payload, context=None, local_only=None):
         """Authenticate and execute one RPC command.
 
-        Public commands are limited to ``auth.login`` and ``auth.patient``.
+        Public commands are ``auth.login``, ``auth.patient``, and the
+        loopback-only ``auth.admin_*`` commands.
         Every other command requires a valid token. Dotted command names map
         to ``Service`` snake_case methods; private helpers and ``seed_demo``
         are not remotely callable. ``backup.import`` clears all sessions after
@@ -93,13 +117,49 @@ class Api:
         try:
             if not isinstance(cmd, str) or not isinstance(payload, dict):
                 raise QanunError("درخواست معتبر نیست.")
+            if local_only is None:
+                # Direct unit calls default to local; the HTTP handler always
+                # supplies a context derived from the real socket peer address.
+                request_context = {"local_only": True if context is None
+                                   else bool(context.get("local_only", False))}
+            else:
+                request_context = {"local_only": bool(local_only)}
+            is_local = request_context["local_only"]
+
+            admin_commands = {
+                "auth_admin_status": "status",
+                "auth.admin_status": "status",
+                "auth_admin_setup": "setup",
+                "auth.admin_setup": "setup",
+                "auth_admin_login": "login",
+                "auth.admin_login": "login",
+            }
+            if cmd in admin_commands:
+                if not is_local:
+                    raise PermissionDenied(
+                        "ورود و مدیریت مدیر فقط روی خود دستگاه مدیر امکان‌پذیر است.")
+                action = admin_commands[cmd]
+                if action == "status":
+                    return self._ok(self.service.auth_admin_status())
+                if action == "setup":
+                    user = self.service.auth_admin_setup(
+                        payload.get("username"), payload.get("password"),
+                        payload.get("full_name"))
+                else:
+                    user = self.service.auth_admin_login(
+                        payload.get("username"), payload.get("password"))
+                return self._ok({
+                    "user": user,
+                    "token": self._token(user, local_only=True),
+                })
+
             if cmd == "auth.login":
                 user = self.service.auth_login(payload.get("username"), payload.get("password"))
-                return self._ok({"user": user, "token": self._token(user)})
+                return self._ok({"user": user, "token": self._token(user, local_only=False)})
             if cmd == "auth.patient":
                 user = self.service.auth_patient(payload.get("national_id"))
-                return self._ok({"user": user, "token": self._token(user)})
-            actor = self._actor(token)
+                return self._ok({"user": user, "token": self._token(user, local_only=False)})
+            actor = self._actor(token, request_context)
             if cmd == "auth.me":
                 return self._ok(actor)
             if cmd == "auth.logout":
@@ -169,8 +229,12 @@ class Handler(BaseHTTPRequestHandler):
                 # The RPC envelope must be a JSON object; reject arrays/scalars
                 # here so they receive the same stable error envelope as bad JSON.
                 raise ValueError("RPC request must be a JSON object")
+            request_context = {
+                "local_only": is_loopback_address(self.client_address[0]),
+            }
             response = self.api.dispatch(request.get("token"), request.get("cmd"),
-                                         request.get("payload") or {})
+                                         request.get("payload") or {},
+                                         context=request_context)
         except (ValueError, json.JSONDecodeError):
             response = {"ok": False, "error": {"code": "invalid", "message": "بدنهٔ درخواست معتبر نیست."}}
         self._send(response)
@@ -202,6 +266,7 @@ class Server:
             self.db.close()
             raise
         self.httpd.daemon_threads = True
+        self.host = host
         self.thread = None
         self.discovery = None
         self.discovery_port = discovery_port if enable_discovery else None
@@ -212,10 +277,40 @@ class Server:
     def port(self):
         return self.httpd.server_address[1]
 
+    @property
+    def local_url(self):
+        """Return the loopback URL for the actual bound port."""
+        return f"http://127.0.0.1:{self.port}"
+
+    def wait_ready(self, timeout=5.0, poll_interval=0.05):
+        """Wait until ``/health`` confirms that the HTTP listener is serving."""
+        probe_host = str(self.host or "").strip()
+        if probe_host in ("", "0.0.0.0", "::", "localhost"):
+            probe_host = "127.0.0.1"
+        if ":" in probe_host and not probe_host.startswith("["):
+            probe_host = f"[{probe_host}]"
+        url = f"http://{probe_host}:{self.port}/health"
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            remaining = deadline - time.monotonic()
+            try:
+                with open_direct(url, timeout=max(0.05, min(0.5, remaining))) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                if isinstance(payload, dict) and payload.get("ok") is True:
+                    return True
+            except (OSError, TimeoutError, ValueError):
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(max(0.01, float(poll_interval)))
+
     def start(self):
         """Start serving in a daemon thread and return ``self`` for chaining."""
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+        if not self.wait_ready():
+            self.stop()
+            raise RuntimeError("سرور محلی در زمان مقرر آماده نشد.")
         if self._enable_discovery:
             # UDP discovery is optional: a busy discovery port must not prevent
             # the HTTP server from serving clients on the configured TCP port.
@@ -257,5 +352,6 @@ class Server:
             self.httpd.shutdown()
             self.thread.join(timeout=5)
             self.thread = None
-        self.httpd.server_close()
+        if self.httpd is not None:
+            self.httpd.server_close()
         self.db.close()

@@ -8,7 +8,11 @@ from __future__ import annotations
 from database import now_text
 
 
-STAFF_ROLES = ("manager", "pharmacist", "warehouseKeeper")
+# Roles that can be managed from the staff users page. The manager account is
+# deliberately excluded: it is created and authenticated only by the local
+# admin flow, and each database may contain at most one manager.
+STAFF_ROLES = ("pharmacist", "warehouseKeeper")
+ALL_STAFF_ROLES = ("manager", *STAFF_ROLES)
 CATEGORIES = ("OTC", "prescription", "controlled")
 
 

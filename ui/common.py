@@ -52,7 +52,15 @@ OPERATION_NAMES = {
     "notice_send": "ارسال پیام", "notice_reply": "پاسخ پیام", "work_report": "گزارش کار",
     "patient_login": "ورود بیمار", "backup_import": "بازیابی پشتیبان",
     "backup_export": "تهیهٔ پشتیبان",
+    "admin_setup": "ساخت حساب مدیر",
+    "admin_login": "ورود مدیر",
+    "admin_migration": "مهاجرت مدیران قدیمی",
 }
+
+
+LOGIN_TAB_STAFF = 0
+LOGIN_TAB_PATIENT = 1
+LOGIN_TAB_ADMIN = 2
 
 
 LAST_SERVER_URL_KEY = "last_server_url"

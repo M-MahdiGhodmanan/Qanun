@@ -17,7 +17,8 @@ import time
 import uuid
 from urllib.error import URLError
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+
+from http_transport import open_direct
 
 
 PROTOCOL_VERSION = 1
@@ -179,7 +180,7 @@ def probe_health(host, port, timeout=DEFAULT_PROBE_TIMEOUT):
     try:
         port = _port(int(port), "port")
         url = f"http://{_format_host_port(host, port)}/health"
-        with urlopen(url, timeout=timeout) as response:
+        with open_direct(url, timeout=timeout) as response:
             payload = json.loads(response.read(65536).decode("utf-8"))
         return server_from_health(payload, host, port)
     except (OSError, TimeoutError, URLError, TypeError, ValueError):

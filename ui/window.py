@@ -16,7 +16,9 @@ from ui_theme import nav_icon
 
 from .admin import AuditPage, BackupPage, UsersPage
 from .catalog import CatalogPage
-from .common import ROLE_NAMES, Form
+from .common import (
+    LOGIN_TAB_ADMIN, LOGIN_TAB_PATIENT, LOGIN_TAB_STAFF, ROLE_NAMES, Form,
+)
 from .login import DashboardPage, LoginPage
 from .messages import MessagesPage
 from .reports import ReportsPage
@@ -40,12 +42,27 @@ class _Emitter(QObject):
 class MainWindow(QMainWindow):
     """Application shell that owns the login flow, role navigation, and async RPC calls."""
 
-    def __init__(self, client=None, auto_discover=False, default_address=""):
+    def __init__(self, client=None, auto_discover=False, default_address="",
+                 local_host=None, admin_enabled=True, admin_state=None):
         super().__init__()
         # ``client`` is supplied in manager/--connect mode. Client auto mode
         # starts without a server and lets LoginPage discover and create one.
         self.client = client
         self.auto_discover = bool(auto_discover and client is None)
+        # The local host controller owns the administrator database and server
+        # lifecycle. ``--connect`` mode passes no host and disables the admin
+        # tab entirely; a normal client launch passes an unstarted host so the
+        # admin tab can create a local database only on explicit submission.
+        self.local_host = local_host
+        self.admin_enabled = bool(admin_enabled and local_host is not None)
+        self.admin_state = admin_state or {
+            "configured": False, "exists": False,
+            "error": None, "error_code": None,
+        }
+        # Login routing remembers which tab authenticated the current session
+        # so logout returns the user to the same place.
+        self.login_tab = LOGIN_TAB_STAFF
+        self.login_origin = None
         self.user = None
         self.shell = None
         self.rev = None
@@ -115,16 +132,69 @@ class MainWindow(QMainWindow):
         dialog = Form(self, title, fields, data)
         return dialog.values() if dialog.exec() == QDialog.Accepted else None
 
-    def attach(self, user):
+    def probe_admin_state(self):
+        """Run the read-only local admin-state check and cache the result."""
+        if self.local_host is None:
+            return {
+                "configured": False, "exists": False,
+                "error": "ورود مدیر فقط روی دستگاه مدیر ممکن است.",
+                "error_code": "disabled",
+            }
+        state = self.local_host.probe_state()
+        self.admin_state = state
+        return state
+
+    def attach(self, user, origin=None):
+        """Open the role-aware shell for an authenticated user.
+
+        ``origin`` is the login tab that authenticated the session. Manager
+        sessions are only routed from the local admin tab; the server already
+        enforces the same rule, and this guard keeps the UI consistent.
+        """
         if self.client is None:
             # Defensive guard: the login flow always creates a client first.
             return
+        origin = origin or (
+            "admin" if user.get("role") == "manager" else "staff")
+        if user.get("role") == "manager" and origin != "admin":
+            return
+        self.login_origin = origin
+        if origin == "admin":
+            self.login_tab = LOGIN_TAB_ADMIN
+        elif origin == "patient":
+            self.login_tab = LOGIN_TAB_PATIENT
+        else:
+            self.login_tab = LOGIN_TAB_STAFF
         self.user = user
         self.rev = self.client.revision
         self.build_shell()
         self.stack.setCurrentWidget(self.shell)
         self.statusBar().showMessage(
             f"{user['full_name']} — {ROLE_NAMES.get(user['role'], user['role'])}")
+        if self.login_origin == "admin":
+            self._show_admin_notices()
+
+    def _show_admin_notices(self):
+        """Show and acknowledge one-time database migration notices.
+
+        Migration notices are only relevant to the local manager and are
+        acknowledged after the manager has seen them.
+        """
+        def done(notices):
+            if not notices:
+                return
+            body = "\n\n".join(str(row.get("body", "")) for row in notices)
+            QMessageBox.information(self, "اعلان مدیر", body)
+            for row in notices:
+                notice_id = row.get("notice_id")
+                if notice_id is None:
+                    continue
+                try:
+                    self.client.call("admin_notice.ack", notice_id=notice_id)
+                except QanunError:
+                    pass
+
+        self.call(lambda: self.client.call("admin_notices.list"), done)
 
     def build_shell(self):
         if self.shell is not None:
@@ -232,10 +302,12 @@ class MainWindow(QMainWindow):
     def logout(self):
         if self.client is None:
             self.user = None
-            self.login.reset()
+            self.login_origin = None
+            self.login.reset(self.login_tab)
             self.stack.setCurrentWidget(self.login)
             return
         client = self.client
+        target_tab = self.login_tab
 
         def done(_result=None, _error=None):
             # Clear local credentials even if the logout RPC fails; a stale
@@ -243,12 +315,15 @@ class MainWindow(QMainWindow):
             client.token = None
             client.user = None
             self.user = None
+            self.login_origin = None
             self.rev = None
             if self.shell is not None:
                 self.stack.removeWidget(self.shell)
                 self.shell.deleteLater()
                 self.shell = None
-            self.login.reset()
+            # Return to the tab that authenticated this session; for the admin
+            # tab, reset() also refreshes the read-only manager state.
+            self.login.reset(target_tab)
             self.stack.setCurrentWidget(self.login)
             self.statusBar().showMessage("از سامانه خارج شدید.")
 

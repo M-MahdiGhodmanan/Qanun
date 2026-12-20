@@ -1,9 +1,9 @@
-"""Qanun entry point: the manager runs a server, everyone else connects over the LAN.
+"""Qanun entry point: the manager host owns SQLite, everyone else uses the LAN.
 
-In server mode this process opens the SQLite database, starts the threaded
-JSON-RPC service, and also opens the desktop GUI against that local server.
-In client mode it connects the GUI to another machine's server. A Qt lock
-file prevents two server processes from sharing the same database path.
+The local host controller owns the per-database process lock and the threaded
+JSON-RPC service. A normal launch performs a read-only admin-state check and
+only hosts automatically when an existing local database already has a
+manager. Client mode connects the GUI to another machine's server.
 """
 
 from __future__ import annotations
@@ -13,13 +13,13 @@ import socket
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QLibraryInfo, QLockFile, Qt, QTranslator
+from PySide6.QtCore import QLibraryInfo, Qt, QTranslator
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 import firewall
 import firewall_helper
 from client import Client
-from server import Server
+from local_host import LocalHost, LocalHostError, probe_admin_state
 from ui import MainWindow
 from ui.common import base_url
 from ui_theme import STYLE, install_theme
@@ -56,12 +56,6 @@ def parse_args():
     parser.add_argument("--firewall-helper", action="store_true",
                         help=argparse.SUPPRESS)
     return parser.parse_args()
-
-
-def is_loopback_host(host):
-    """Return whether a bind host only accepts local connections."""
-    value = str(host or "").strip().lower()
-    return value in ("localhost", "::1") or value.startswith("127.")
 
 
 def ask_firewall_permission(tcp_port, udp_port):
@@ -141,92 +135,112 @@ def main():
     translator = QTranslator(app)
     if translator.load("qtbase_fa", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
         app.installTranslator(translator)
-    # Server mode holds a per-database lock so two processes cannot compete
-    # for the same SQLite file; client mode never opens the database directly.
-    lock = None
-    server = None
-    firewall_notice = ""
-    if args.server:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = QLockFile(str(db_path) + ".lock")
-        lock.setStaleLockTime(0)
-        if not lock.tryLock(100):
-            QMessageBox.critical(None, "قانون",
-                                 "یک نمونهٔ دیگر از سرور روی همین پایگاه داده در حال اجراست.")
-            return 1
-        # A loopback-only server cannot be reached by LAN clients, so do not
-        # advertise it through UDP discovery.
-        enable_discovery = not args.no_discovery and not is_loopback_host(args.host)
+
+    def handle_firewall(tcp_port, udp_port):
+        """Run the existing firewall permission/UAC flow for the local host.
+
+        PyInstaller one-file builds unpack a temporary child executable under
+        %TEMP%; scoping a persistent firewall rule to that path would break on
+        the next launch. Frozen builds therefore use port-scoped rules, while
+        source runs can target the real script.
+        """
+        program = None
+        if not getattr(sys, "frozen", False):
+            program = firewall.resolve_listening_program(tcp_port)
+        return prepare_firewall(tcp_port, udp_port, program=program)
+
+    # The startup check is strictly read-only: it never creates a database,
+    # never creates an administrator, and never shows admin setup UI. It only
+    # decides whether an existing local admin database should be hosted for
+    # LAN staff/patient clients.
+    startup_state = probe_admin_state(db_path)
+    host = None
+    startup_notice = ""
+
+    if args.connect:
+        # Remote client-only mode: the administrator tab is disabled because
+        # manager authentication is only allowed on the administrator machine.
+        window = MainWindow(
+            Client(base_url(args.connect)), local_host=None, admin_enabled=False)
+    else:
         try:
-            server = Server(
-                db_path, host=args.host, port=args.port,
+            host = LocalHost(
+                db_path,
+                host=args.host,
+                port=args.port,
                 demo=args.demo or args.fresh_demo,
                 discovery_port=args.discovery_port,
                 display_name=args.name,
-                enable_discovery=enable_discovery,
+                enable_discovery=not args.no_discovery,
+                enable_firewall=not args.no_firewall,
+                firewall_handler=handle_firewall,
             )
-        except (OSError, ValueError) as error:
-            lock.unlock()
-            QMessageBox.critical(None, "قانون", f"راه‌اندازی سرور ممکن نشد: {error}")
+        except LocalHostError as error:
+            # Invalid database path (for example a UNC network share) is a
+            # configuration error, so report it before opening the window.
+            QMessageBox.critical(None, "قانون", error.message)
             return 1
-        server.start()
-        if not args.no_firewall and not is_loopback_host(args.host):
-            # PyInstaller one-file builds unpack a temporary child executable
-            # under %TEMP%; scoping a persistent firewall rule to that path
-            # would break on the next launch. Frozen builds therefore use
-            # port-scoped rules, while source runs can target the real script.
-            program = None
-            if not getattr(sys, "frozen", False):
-                program = firewall.resolve_listening_program(server.port)
-            udp_port = server.discovery_port or args.discovery_port or 8766
-            outcome = prepare_firewall(server.port, udp_port, program=program)
-            if outcome.get("local_only"):
-                firewall_notice = outcome.get("message", "")
-                bound_port = server.port
-                server.stop()
-                try:
-                    # Keep the manager usable locally without exposing an
-                    # unreachable UDP advertisement to the LAN.
-                    server = Server(
-                        db_path, host="127.0.0.1", port=bound_port,
-                        demo=args.demo or args.fresh_demo,
-                        discovery_port=args.discovery_port,
-                        display_name=args.name,
-                        enable_discovery=False,
-                    )
-                    server.start()
-                except (OSError, ValueError) as error:
-                    server = None
-                    lock.unlock()
-                    QMessageBox.critical(None, "قانون",
-                                         f"راه‌اندازی سرور ممکن نشد: {error}")
+        should_host = args.server or (
+            startup_state.get("configured")
+            and startup_state.get("error_code") is None)
+        started = False
+        if should_host:
+            try:
+                host.start()
+                started = True
+            except LocalHostError as error:
+                if args.server:
+                    QMessageBox.critical(None, "قانون", error.message)
                     return 1
-        try:
-            lan = socket.gethostbyname(socket.gethostname())
-        except OSError:
-            lan = "127.0.0.1"
-        address = f"127.0.0.1:{server.port}"
-        print(f"Qanun server ready: http://{lan}:{server.port} (local: http://{address})")
-        window = MainWindow(Client(f"http://{address}"))
-        window.show()
-        if firewall_notice:
-            window.show_notice(firewall_notice)
-    else:
-        if args.connect:
-            window = MainWindow(Client(base_url(args.connect)))
-        elif args.no_discovery:
-            window = MainWindow(None, auto_discover=False,
-                                default_address="127.0.0.1:8765")
+                # An existing admin database could not be hosted right now
+                # (for example the port is busy). Keep the app usable as a
+                # client and show the concrete reason on the admin tab.
+                startup_notice = error.message
+        if started:
+            local_client = host.client()
+            address = f"127.0.0.1:{host.server.port}"
+            try:
+                lan = socket.gethostbyname(socket.gethostname())
+            except OSError:
+                lan = "127.0.0.1"
+            print(f"Qanun server ready: http://{lan}:{host.server.port} "
+                  f"(local: http://{address})")
+            window = MainWindow(
+                local_client,
+                local_host=host,
+                admin_enabled=True,
+                admin_state=host.probe_state(),
+            )
+            if host.firewall_warning:
+                window.show_notice(host.firewall_warning)
         else:
-            window = MainWindow(None, auto_discover=True)
-        window.show()
+            # Pure client until the user explicitly opens the admin tab and
+            # submits the local manager creation form.
+            if args.no_discovery:
+                window = MainWindow(
+                    None,
+                    auto_discover=False,
+                    default_address="127.0.0.1:8765",
+                    local_host=host,
+                    admin_enabled=True,
+                    admin_state=startup_state,
+                )
+            else:
+                window = MainWindow(
+                    None,
+                    auto_discover=True,
+                    local_host=host,
+                    admin_enabled=True,
+                    admin_state=startup_state,
+                )
+        if startup_notice:
+            window.show_notice(startup_notice)
+    window.show()
     try:
         code = app.exec()
     finally:
-        if server is not None:
-            server.stop()
-        if lock is not None:
-            lock.unlock()
+        if host is not None:
+            host.stop()
     return code
 
 

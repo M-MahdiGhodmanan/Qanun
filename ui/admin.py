@@ -39,7 +39,9 @@ class UsersPage(Page):
                     ("نقش", lambda row: ROLE_NAMES.get(row["role"], row["role"]))])
 
     def create(self):
-        options = [(ROLE_NAMES[key], key) for key in ("manager", "pharmacist", "warehouseKeeper")]
+        # The sole manager is managed from the local admin tab, never through
+        # staff user management.
+        options = [(ROLE_NAMES[key], key) for key in ("pharmacist", "warehouseKeeper")]
         values = self.window.ask("کاربر جدید", [
             {"key": "full_name", "label": "نام و نام خانوادگی", "type": "text"},
             {"key": "username", "label": "نام کاربری", "type": "text"},
@@ -53,7 +55,7 @@ class UsersPage(Page):
         record = selected_row(self.table, self.rows)
         if not record:
             return
-        options = [(ROLE_NAMES[key], key) for key in ("manager", "pharmacist", "warehouseKeeper")]
+        options = [(ROLE_NAMES[key], key) for key in ("pharmacist", "warehouseKeeper")]
         values = self.window.ask("ویرایش کاربر", [
             {"key": "full_name", "label": "نام و نام خانوادگی", "type": "text"},
             {"key": "role", "label": "نقش", "type": "choice", "options": options},

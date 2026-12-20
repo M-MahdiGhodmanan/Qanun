@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
+from http_transport import open_direct
 from service import QanunError
 
 
@@ -39,7 +40,7 @@ class Client:
         request = Request(self.base_url + "/rpc", data=body,
                           headers={"Content-Type": "application/json; charset=utf-8"})
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with open_direct(request, timeout=self.timeout) as response:
                 result = json.loads(response.read().decode("utf-8"))
         except (URLError, OSError, TimeoutError) as error:
             raise QanunError(f"ارتباط با سرور برقرار نشد: {self.base_url}") from error
@@ -52,6 +53,23 @@ class Client:
     def login(self, username, password):
         """Authenticate a staff account and remember its token/user."""
         data = self.call("auth.login", username=username, password=password)
+        self.token, self.user = data["token"], data["user"]
+        return self.user
+
+    def admin_status(self):
+        """Read the local-only administrator state without creating a session."""
+        return self.call("auth.admin_status")
+
+    def admin_setup(self, username, password, full_name):
+        """Create the sole local administrator and remember its session."""
+        data = self.call(
+            "auth.admin_setup", username=username, password=password, full_name=full_name)
+        self.token, self.user = data["token"], data["user"]
+        return self.user
+
+    def admin_login(self, username, password):
+        """Authenticate the local administrator and remember its session."""
+        data = self.call("auth.admin_login", username=username, password=password)
         self.token, self.user = data["token"], data["user"]
         return self.user
 
@@ -75,7 +93,7 @@ class Client:
         """Fetch public server metadata from ``/health`` with validation."""
         request_timeout = self.timeout if timeout is None else timeout
         try:
-            with urlopen(self.base_url + "/health", timeout=request_timeout) as response:
+            with open_direct(self.base_url + "/health", timeout=request_timeout) as response:
                 result = json.loads(response.read().decode("utf-8"))
         except (URLError, OSError, TimeoutError, ValueError) as error:
             raise QanunError(f"ارتباط با سرور برقرار نشد: {self.base_url}") from error
@@ -88,7 +106,7 @@ class Client:
     def server_revision(self):
         """Poll ``/revision`` for refresh checks; return ``None`` if unreachable."""
         try:
-            with urlopen(self.base_url + "/revision", timeout=5) as response:
+            with open_direct(self.base_url + "/revision", timeout=5) as response:
                 return json.loads(response.read().decode("utf-8")).get("revision")
         except (URLError, OSError, TimeoutError):
             return None
