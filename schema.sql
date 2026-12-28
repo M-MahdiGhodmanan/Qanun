@@ -39,6 +39,8 @@ CREATE TABLE users (
     username      TEXT UNIQUE,
     password_hash TEXT,
     national_id   TEXT UNIQUE,
+    is_active     INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),
+    auth_version  INTEGER NOT NULL DEFAULT 0 CHECK (auth_version >= 0),
     CHECK (
         (role = 'patient' AND national_id IS NOT NULL AND length(national_id) = 10
          AND national_id NOT GLOB '*[^0-9]*' AND username IS NULL AND password_hash IS NULL)

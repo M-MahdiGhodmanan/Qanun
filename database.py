@@ -87,6 +87,7 @@ class Database:
             self.ensure_profiles()
             self.ensure_server_meta()
             self.ensure_admin_constraint()
+            self.ensure_user_account_columns()
 
     def _connect(self):
         """Open the shared connection with explicit transaction and FK control.
@@ -181,6 +182,36 @@ class Database:
                 """CREATE UNIQUE INDEX IF NOT EXISTS one_manager_per_system
                    ON users(role) WHERE role='manager'""")
             return {"kept": dict(managers[0]) if managers else None, "demoted": []}
+
+
+    def ensure_user_account_columns(self):
+        """Migrate legacy databases to staff deactivation + auth versioning.
+
+        ``is_active`` implements manager deactivation of staff accounts and
+        ``auth_version`` invalidates sessions after credential/role changes.
+        Manager and patient rows are always active by invariant (a restored
+        or hand-edited backup must never lock out the sole manager), and any
+        malformed staff value fails closed to inactive. Metadata-only: this
+        does not advance the shared business revision.
+        """
+        with self.lock:
+            columns = {row[1] for row in self.conn.execute("PRAGMA table_info(users)")}
+            if "is_active" not in columns:
+                self.conn.execute(
+                    "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL "
+                    "DEFAULT 1 CHECK (is_active IN (0,1))")
+            if "auth_version" not in columns:
+                self.conn.execute(
+                    "ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL "
+                    "DEFAULT 0 CHECK (auth_version >= 0)")
+            self.conn.execute(
+                "UPDATE users SET is_active=1 WHERE role IN ('manager','patient')")
+            self.conn.execute(
+                """UPDATE users SET is_active=CASE WHEN is_active=1 THEN 1 ELSE 0 END
+                   WHERE role NOT IN ('manager','patient')""")
+            self.conn.execute(
+                """UPDATE users SET auth_version=0
+                   WHERE typeof(auth_version) <> 'integer' OR auth_version < 0""")
 
     def pending_admin_notices(self):
         """Return unacknowledged migration notices for the local manager."""
@@ -367,6 +398,7 @@ class Database:
                 # Restored backups may also predate the one-manager invariant.
                 # Normalize them before the live service can accept sessions.
                 self.ensure_admin_constraint()
+                self.ensure_user_account_columns()
                 self.conn.execute("UPDATE store_state SET revision = revision + 1 WHERE state_id = 1")
             except BaseException:
                 if previous.exists():
@@ -487,7 +519,9 @@ def seed_demo_notice_if_needed(conn, manager_id):
         return False
     recipients = [row["user_id"] for row in conn.execute(
         """SELECT user_id FROM users
-           WHERE username IN ('pharmacist','warehouse') ORDER BY user_id""")]
+           WHERE username IN ('pharmacist','warehouse')
+             AND role IN ('pharmacist','warehouseKeeper') AND is_active=1
+           ORDER BY user_id""")]
     if not recipients:
         return False
     cursor = conn.execute(

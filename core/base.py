@@ -22,6 +22,24 @@ class ServiceBase:
         """
         if not actor or not actor.get("user_id"):
             raise PermissionDenied("ابتدا وارد سامانه شوید.")
+        # Revalidate against the database so deactivation, deletion, role
+        # changes, and credential changes (auth_version bump) take effect on
+        # the very next service call, not at session expiry. Manager and
+        # patient rows are always active by invariant.
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE user_id=?", (actor["user_id"],)).fetchone()
+        if row is None:
+            raise PermissionDenied("نشست شما منقضی شده است. دوباره وارد شوید.")
+        if row["role"] not in ("manager", "patient") and row["is_active"] != 1:
+            raise PermissionDenied("نشست شما منقضی شده است. دوباره وارد شوید.")
+        if actor.get("auth_version") is not None and \
+                actor["auth_version"] != row["auth_version"]:
+            raise PermissionDenied("نشست شما منقضی شده است. دوباره وارد شوید.")
+        actor.update({"role": row["role"], "full_name": row["full_name"],
+                      "username": row["username"],
+                      "auth_version": row["auth_version"],
+                      "is_active": row["is_active"]})
         if actor["role"] == "patient" and not allow_patient:
             raise PermissionDenied("این بخش برای بیماران در دسترس نیست.")
         if allow_manager and actor["role"] == "manager":

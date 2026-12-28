@@ -26,9 +26,11 @@ class NoticesMixin(ServiceBase):
             notice_id = cursor.lastrowid
             for user_id in user_ids:
                 user_id = whole(user_id, "گیرنده", 1)
-                row = conn.execute("SELECT role FROM users WHERE user_id=?", (user_id,)).fetchone()
+                row = conn.execute("SELECT role, is_active FROM users WHERE user_id=?", (user_id,)).fetchone()
                 if row is None or row["role"] == "patient":
                     raise QanunError("گیرنده باید یکی از کارکنان باشد.")
+                if row["role"] != "manager" and row["is_active"] != 1:
+                    raise QanunError("گیرندهٔ غیرفعال نمی‌تواند اعلان دریافت کند.")
                 conn.execute("INSERT INTO notification_recipients(notice_id,user_id) VALUES (?,?)",
                              (notice_id, user_id))
             audit(conn, actor, "notice_send", "ارسال اعلان داخلی")

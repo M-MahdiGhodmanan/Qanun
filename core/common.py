@@ -51,8 +51,11 @@ def text(value, label):
 
 def public_user(row):
     """Return only the non-sensitive fields of a user row."""
+    keys = row.keys()
     return {"user_id": row["user_id"], "role": row["role"], "full_name": row["full_name"],
-            "username": row["username"], "national_id": row["national_id"]}
+            "username": row["username"], "national_id": row["national_id"],
+            "is_active": row["is_active"] if "is_active" in keys else 1,
+            "auth_version": row["auth_version"] if "auth_version" in keys else 0}
 
 
 def audit(conn, actor, operation, description, receipt_id=None, drug_id=None, delta=None, when=None):

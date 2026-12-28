@@ -90,7 +90,15 @@ class Api:
         return token
 
     def _actor(self, token, context=None):
-        """Resolve a live token to an actor, rejecting missing/expired sessions."""
+        """Resolve a live token to an actor, rejecting stale sessions.
+
+        The session snapshot is revalidated against the database on every
+        request: deleted or deactivated staff, and any session issued before
+        a credential/role/username change (``auth_version`` bump), are
+        rejected immediately instead of at the 12-hour expiry. The returned
+        actor always carries current identity fields. Manager and patient
+        rows are always active by invariant.
+        """
         if not isinstance(token, str) or not token:
             raise PermissionDenied("ابتدا وارد سامانه شوید.")
         local_only = True if context is None else bool(context.get("local_only", False))
@@ -99,10 +107,36 @@ class Api:
             if entry is None or entry["expires"] < time.time():
                 self.sessions.pop(token, None)
                 raise PermissionDenied("نشست شما منقضی شده است. دوباره وارد شوید.")
-            user = dict(entry["user"])
-            if (entry.get("local_only") or user.get("role") == "manager") and not local_only:
-                raise PermissionDenied("نشست مدیر فقط روی دستگاه مدیر معتبر است.")
-            return user
+            snapshot = dict(entry["user"])
+            entry_local_only = bool(entry.get("local_only"))
+        # DB read outside Api.lock so session operations never stall behind a
+        # long database transaction.
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE user_id=?",
+                (snapshot["user_id"],)).fetchone()
+        stale = (
+            row is None
+            or (row["role"] not in ("manager", "patient")
+                and row["is_active"] != 1)
+            or snapshot.get("auth_version", 0) != row["auth_version"])
+        if stale:
+            with self.lock:
+                # Evict only if this is still the same session entry, so a
+                # concurrent logout/re-login is never resurrected or clobbered.
+                if self.sessions.get(token) is entry:
+                    self.sessions.pop(token, None)
+            raise PermissionDenied("نشست شما منقضی شده است. دوباره وارد شوید.")
+        user = {"user_id": row["user_id"], "role": row["role"],
+                "full_name": row["full_name"], "username": row["username"],
+                "national_id": row["national_id"], "is_active": row["is_active"],
+                "auth_version": row["auth_version"]}
+        if (entry_local_only or user["role"] == "manager") and not local_only:
+            raise PermissionDenied("نشست مدیر فقط روی دستگاه مدیر معتبر است.")
+        with self.lock:
+            if self.sessions.get(token) is entry:
+                entry["user"] = user
+        return dict(user)
 
     def dispatch(self, token, cmd, payload, context=None, local_only=None):
         """Authenticate and execute one RPC command.
