@@ -136,7 +136,8 @@ class MessagesPage(Page):
         staff = self.staff or []
         values = self.window.ask("پیام داخلی جدید", [
             {"key": "user_ids", "label": "گیرندگان", "type": "checks",
-             "options": [(row["full_name"], row["user_id"]) for row in staff]},
+             "options": [(row["full_name"], row["user_id"]) for row in staff
+                             if row.get("is_active", 1) == 1]},
             {"key": "body", "label": "متن پیام", "type": "multiline"}])
         if values is None:
             return

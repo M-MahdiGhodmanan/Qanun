@@ -15,6 +15,13 @@ from .common import (
 )
 
 
+USERS_COLUMNS = [
+    ("نام", "full_name"), ("نام کاربری", "username"),
+    ("نقش", lambda row: ROLE_NAMES.get(row["role"], row["role"])),
+    ("وضعیت", lambda row: "فعال" if row.get("is_active", 1) == 1 else "غیرفعال"),
+]
+
+
 class UsersPage(Page):
     """Manager-only account administration and role assignment."""
     title = "کاربران"
@@ -24,8 +31,10 @@ class UsersPage(Page):
         row.addStretch(1)
         row.addWidget(self.button("کاربر جدید", self.create, True))
         row.addWidget(self.button("ویرایش", self.edit))
-        self.table = make_table([("نام", "full_name"), ("نام کاربری", "username"),
-                                 ("نقش", lambda row: ROLE_NAMES.get(row["role"], row["role"]))])
+        row.addWidget(self.button("غیرفعال‌سازی", self.deactivate))
+        row.addWidget(self.button("فعال‌سازی", self.activate))
+        row.addWidget(self.button("حذف", self.delete))
+        self.table = make_table(USERS_COLUMNS)
         self.table.doubleClicked.connect(lambda _: self.edit())
         self.area.addWidget(self.table, 1)
 
@@ -34,9 +43,18 @@ class UsersPage(Page):
 
     def show_data(self, rows):
         self.rows = rows
-        fill_table(self.table, rows,
-                   [("نام", "full_name"), ("نام کاربری", "username"),
-                    ("نقش", lambda row: ROLE_NAMES.get(row["role"], row["role"]))])
+        fill_table(self.table, rows, USERS_COLUMNS)
+
+    def _selected(self):
+        record = selected_row(self.table, self.rows)
+        if not record:
+            QMessageBox.information(self, "کاربران", "ابتدا یک کاربر را انتخاب کنید.")
+        return record
+
+    def _confirm(self, title, text):
+        return QMessageBox.question(
+            self, title, text,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     def create(self):
         # The sole manager is managed from the local admin tab, never through
@@ -52,22 +70,107 @@ class UsersPage(Page):
                              lambda _result: self.load())
 
     def edit(self):
-        record = selected_row(self.table, self.rows)
+        record = self._selected()
         if not record:
             return
         options = [(ROLE_NAMES[key], key) for key in ("pharmacist", "warehouseKeeper")]
         values = self.window.ask("ویرایش کاربر", [
             {"key": "full_name", "label": "نام و نام خانوادگی", "type": "text"},
+            {"key": "username", "label": "نام کاربری", "type": "text"},
             {"key": "role", "label": "نقش", "type": "choice", "options": options},
             {"key": "password", "label": "رمز عبور جدید (اختیاری)", "type": "password"}], record)
         if values is None:
             return
         payload = {"user_id": record["user_id"], "full_name": values["full_name"],
-                   "role": values["role"]}
+                   "username": values["username"], "role": values["role"]}
         if values["password"]:
             payload["password"] = values["password"]
         self.window.call(lambda: self.client.call("users.update", **payload),
                          lambda _result: self.load())
+
+    def deactivate(self):
+        record = self._selected()
+        if not record:
+            return
+        if record.get("is_active", 1) != 1:
+            QMessageBox.information(
+                self, "غیرفعال‌سازی",
+                f"حساب {record['full_name']} ({record['username']}) از قبل غیرفعال است.")
+            return
+        if not self._confirm(
+                "غیرفعال‌سازی کاربر",
+                f"حساب {record['full_name']} ({record['username']}) غیرفعال شود؟\n"
+                "نشست‌های فعال او فوراً بسته می‌شود و دیگر نمی‌تواند وارد شود؛ "
+                "سابقه و نام کاربری او حفظ می‌شود."):
+            return
+        self.window.call(
+            lambda: self.client.call("users.set_active", user_id=record["user_id"],
+                                     is_active=False),
+            lambda _result: self.load())
+
+    def activate(self):
+        record = self._selected()
+        if not record:
+            return
+        if record.get("is_active", 1) == 1:
+            QMessageBox.information(
+                self, "فعال‌سازی",
+                f"حساب {record['full_name']} ({record['username']}) از قبل فعال است.")
+            return
+        values = self.window.ask("فعال‌سازی کاربر", [
+            {"key": "password",
+             "label": "رمز عبور جدید (اختیاری؛ خالی یعنی رمز قبلی معتبر می‌شود)",
+             "type": "password"}])
+        if values is None:
+            return
+
+        def work():
+            if values["password"]:
+                self.client.call(
+                    "users.update", user_id=record["user_id"],
+                    full_name=record["full_name"], username=record["username"],
+                    role=record["role"], password=values["password"])
+            return self.client.call("users.set_active", user_id=record["user_id"],
+                                    is_active=True)
+
+        self.window.call(work, lambda _result: self.load())
+
+    def delete(self):
+        record = self._selected()
+        if not record:
+            return
+        name = f"{record['full_name']} ({record['username']})"
+        if record.get("has_history"):
+            if record.get("is_active", 1) != 1:
+                QMessageBox.information(
+                    self, "حذف کاربر",
+                    f"حساب {name} به دلیل داشتن سابقه قابل حذف قطعی نیست و "
+                    "هم‌اکنون غیرفعال است؛ سابقه و نام کاربری او حفظ می‌شود.")
+                return
+            text = (f"حساب {name} دارای سابقه است و قابل حذف قطعی نیست.\n"
+                    "به‌جای حذف، غیرفعال شود؟ نشست‌های فعال او فوراً بسته "
+                    "می‌شود، دیگر نمی‌تواند وارد شود و سابقه و نام کاربری "
+                    "او حفظ می‌شود.")
+        else:
+            text = (f"حساب {name} هیچ سابقه‌ای ندارد و به‌طور قطعی حذف "
+                    "می‌شود؛ نام کاربری او آزاد خواهد شد. ادامه می‌دهید؟")
+        if not self._confirm("حذف کاربر", text):
+            return
+
+        def done(result):
+            outcome = (result or {}).get("outcome")
+            if outcome == "deleted":
+                message = f"حساب {name} حذف شد و نام کاربری آزاد شد."
+            elif outcome == "deactivated":
+                message = (f"حساب {name} غیرفعال شد؛ نشست‌های فعال بسته شد و "
+                           "نام کاربری محفوظ می‌ماند.")
+            else:
+                message = f"حساب {name} از قبل غیرفعال بود."
+            QMessageBox.information(self, "حذف کاربر", message)
+            self.load()
+
+        self.window.call(
+            lambda: self.client.call("users.delete", user_id=record["user_id"]), done)
 
 
 class AuditPage(Page):
@@ -153,8 +256,12 @@ class BackupPage(Page):
         except OSError as error:
             QMessageBox.critical(self, "خواندن", str(error))
             return
-        if QMessageBox.question(self, "بازیابی",
-                                "داده‌های فعلی با این پشتیبان جایگزین شوند؟") != QMessageBox.Yes:
+        if QMessageBox.question(
+                self, "بازیابی",
+                "داده‌های فعلی با این پشتیبان جایگزین شوند؟\n"
+                "بازیابی، وضعیت کاربران (حذف، غیرفعال‌سازی و رمزها) را به "
+                "زمان تهیهٔ پشتیبان برمی‌گرداند.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
 
         def done(_result):
