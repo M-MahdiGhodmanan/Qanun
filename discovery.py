@@ -22,7 +22,7 @@ from http_transport import open_direct
 
 
 PROTOCOL_VERSION = 1
-APP_VERSION = "4.0.1"
+APP_VERSION = "4.1.0"
 DISCOVERY_PORT = 8766
 DEFAULT_TCP_PORT = 8765
 DISCOVERY_REQUEST_TYPE = "qanun.discover"
