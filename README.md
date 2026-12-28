@@ -3,7 +3,7 @@
 **Qanun — Pharmacy Inventory and Sales Management System**
 
 > پروژهٔ درسی درس مهندسی نرم‌افزار — فاز نهایی  
-> نسخهٔ انتشار: `v4.1.0` · [دریافت `Qanun.exe`](https://github.com/M-MahdiGhodmanan/Qanun/releases/download/v4.0/Qanun.exe) · [صفحهٔ انتشارها](https://github.com/M-MahdiGhodmanan/Qanun/releases/tag/v4.1.0)
+> نسخهٔ انتشار: `v4.1.0` · [دریافت بستهٔ اجرایی ویندوز](https://github.com/M-MahdiGhodmanan/Qanun/releases/download/v4.1.0/Qanun-v4.1.0-windows-x64.exe) · [صفحهٔ انتشارها](https://github.com/M-MahdiGhodmanan/Qanun/releases/tag/v4.1.0)
 
 ---
 
@@ -257,10 +257,10 @@ python -m venv .venv
 
 ### انتشار
 
-نسخهٔ `v4.1.0` (حذف و غیرفعال‌سازی کاربران توسط مدیر و بستن فوری نشست‌ها) از صفحهٔ انتشارهای مخزن قابل دریافت است؛ بستهٔ اجرایی ویندوزی همچنان نسخهٔ `v4.0` است:
+نسخهٔ `v4.1.0` (حذف و غیرفعال‌سازی کاربران توسط مدیر و بستن فوری نشست‌ها) همراه با بستهٔ اجرایی ویندوزی از صفحهٔ انتشارهای مخزن قابل دریافت است. بستهٔ اجرایی با GitHub Actions روی ویندوز از سورس ساخته و به همان انتشار پیوست می‌شود:
 
 - صفحهٔ انتشار: <https://github.com/M-MahdiGhodmanan/Qanun/releases/tag/v4.1.0>
-- دریافت مستقیم بستهٔ اجرایی v4.0: <https://github.com/M-MahdiGhodmanan/Qanun/releases/download/v4.0/Qanun.exe>
+- دریافت مستقیم بستهٔ اجرایی ویندوز v4.1.0: <https://github.com/M-MahdiGhodmanan/Qanun/releases/download/v4.1.0/Qanun-v4.1.0-windows-x64.exe>
 
 ---
 
