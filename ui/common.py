@@ -7,7 +7,9 @@ reuse these helpers instead of duplicating table setup or number formatting.
 from __future__ import annotations
 
 from PySide6.QtCore import QDate, Qt
-from PySide6.QtGui import QColor, QRegularExpressionValidator
+from html import escape
+
+from PySide6.QtGui import QColor, QRegularExpressionValidator, QTextDocument
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDialog,
@@ -294,16 +296,16 @@ class Form(QDialog):
 def print_invoice(parent, detail):
     header, lines = detail["header"], detail["lines"]
     rows = "".join(
-        f"<tr><td>{line['brand_name']}</td><td>{fa(line['quantity'])}</td>"
+        f"<tr><td>{escape(str(line['brand_name']))}</td><td>{fa(line['quantity'])}</td>"
         f"<td>{money(line['unit_sale_price'])}</td>"
         f"<td>{money(line['quantity'] * line['unit_sale_price'])}</td></tr>"
         for line in lines)
     html = (
         "<html dir='rtl'><body style=\"font-family:'Vazirmatn';\">"
         "<h2>داروخانهٔ قانون</h2>"
-        f"<p>فاکتور {header['invoice_no']} — {header['issued_at']}</p>"
-        f"<p>صادرکننده: {header['issuer']} — کد ملی بیمار: "
-        f"{header.get('patient_national_id') or '—'}</p>"
+        f"<p>فاکتور {escape(str(header['invoice_no']))} — {escape(str(header['issued_at']))}</p>"
+        f"<p>صادرکننده: {escape(str(header['issuer']))} — کد ملی بیمار: "
+        f"{escape(str(header.get('patient_national_id') or '—'))}</p>"
         "<table border='1' cellspacing='0' cellpadding='5' width='100%'>"
         "<tr><th>دارو</th><th>تعداد</th><th>قیمت واحد (ریال)</th><th>جمع (ریال)</th></tr>"
         f"{rows}<tr><td colspan='3'>جمع کل</td><td>{money(detail['total'])}</td></tr>"

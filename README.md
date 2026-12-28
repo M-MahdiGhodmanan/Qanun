@@ -3,7 +3,7 @@
 **Qanun — Pharmacy Inventory and Sales Management System**
 
 > پروژهٔ درسی درس مهندسی نرم‌افزار — فاز نهایی  
-> نسخهٔ انتشار: `v4.0` · [دریافت `Qanun.exe`](https://github.com/M-MahdiGhodmanan/Qanun/releases/download/v4.0/Qanun.exe) · [صفحهٔ انتشارها](https://github.com/M-MahdiGhodmanan/Qanun/releases/tag/v4.0)
+> نسخهٔ انتشار: `v4.0.1` · [دریافت `Qanun.exe`](https://github.com/M-MahdiGhodmanan/Qanun/releases/download/v4.0/Qanun.exe) · [صفحهٔ انتشارها](https://github.com/M-MahdiGhodmanan/Qanun/releases/tag/v4.0.1)
 
 ---
 
@@ -255,10 +255,10 @@ python -m venv .venv
 
 ### انتشار
 
-بستهٔ اجرایی نسخهٔ `v4.0` از صفحهٔ انتشارهای مخزن قابل دریافت است:
+نسخهٔ `v4.0.1` (رفع باگ چاپ فاکتور) از صفحهٔ انتشارهای مخزن قابل دریافت است؛ بستهٔ اجرایی ویندوزی همچنان نسخهٔ `v4.0` است:
 
-- صفحهٔ انتشار: <https://github.com/M-MahdiGhodmanan/Qanun/releases/tag/v4.0>
-- دریافت مستقیم: <https://github.com/M-MahdiGhodmanan/Qanun/releases/download/v4.0/Qanun.exe>
+- صفحهٔ انتشار: <https://github.com/M-MahdiGhodmanan/Qanun/releases/tag/v4.0.1>
+- دریافت مستقیم بستهٔ اجرایی v4.0: <https://github.com/M-MahdiGhodmanan/Qanun/releases/download/v4.0/Qanun.exe>
 
 ---
 
